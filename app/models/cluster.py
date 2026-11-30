@@ -50,6 +50,12 @@ class Cluster(Base):
     # Required when dynamic_scope = 'new_joiners' or 'new_joiners' is in dynamic_scopes
     joined_on_or_after = Column(Date, nullable=True)
 
+    # What this cohort may be used for:
+    #   'both'       - can receive training courses and assessments (default, legacy behaviour)
+    #   'training'   - training only; assessments can't be assigned to it
+    #   'assessment' - assessments only; hidden from training views
+    purpose = Column(String(16), nullable=False, default="both", server_default="both")
+
     is_archived = Column(Boolean, nullable=False, default=False, server_default=text("false"))
     created_by = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     created_at = Column(TIMESTAMP(timezone=True), server_default=func.now())
@@ -78,6 +84,10 @@ class Cluster(Base):
         CheckConstraint(
             "dynamic_scope IN ('custom', 'everyone', 'full_time', 'annotators_reviewers', 'developers', 'project_managers', 'team_leads', 'new_joiners')",
             name="chk_clusters_dynamic_scope",
+        ),
+        CheckConstraint(
+            "purpose IN ('both', 'training', 'assessment')",
+            name="chk_clusters_purpose",
         ),
         CheckConstraint(
             "dynamic_scope <> 'new_joiners' OR joined_on_or_after IS NOT NULL",
