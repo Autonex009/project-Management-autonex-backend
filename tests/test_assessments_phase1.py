@@ -2929,3 +2929,164 @@ def test_archive_cluster_constant_query_count_no_n_plus_one(db_session, sample_m
     assert len(queries) <= 12, f"Expected O(1) queries on archive_cluster, got {len(queries)}: {queries}"
     assert db_session.query(AssessmentEnrollment).filter_by(assessment_id=941, status="cancelled").count() == 30
     assert db_session.query(AssessmentEnrollment).filter_by(assessment_id=942, status="cancelled").count() == 30
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Cluster purpose (both | training | assessment)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _purpose_admin(db):
+    admin = User(id=1, name="Admin", email="admin@x.com", password_hash="x", role="admin", is_active=True)
+    db.add(admin)
+    db.commit()
+    return admin
+
+
+def _purpose_assessment(db, cfg, aid=501):
+    asm = Assessment(id=aid, title=f"Purpose Test {aid}", test_type="mcq", status="published", test_config=cfg)
+    db.add(asm)
+    db.commit()
+    return asm
+
+
+def _future():
+    return (datetime.now(timezone.utc) + timedelta(days=5)).isoformat()
+
+
+def test_cluster_purpose_defaults_to_both_and_is_returned(http_env):
+    client, db, set_user = http_env["client"], http_env["db"], http_env["set_user"]
+    set_user(_purpose_admin(db))
+
+    created = client.post("/api/clusters", json={"name": "Plain"})
+    assert created.status_code == 201
+    assert created.json()["purpose"] == "both"
+
+    typed = client.post("/api/clusters", json={"name": "Only Tests", "purpose": "assessment"})
+    assert typed.status_code == 201
+    assert typed.json()["purpose"] == "assessment"
+
+    assert client.post("/api/clusters", json={"name": "Bad", "purpose": "everything"}).status_code == 422
+
+    # A row written without purpose (legacy code path) still reads back as 'both'
+    db.add(Cluster(name="Legacy"))
+    db.commit()
+    db.expire_all()
+    assert db.query(Cluster).filter_by(name="Legacy").one().purpose == "both"
+
+
+def test_cluster_purpose_check_constraint_rejects_unknown_value(http_env):
+    db = http_env["db"]
+    db.add(Cluster(name="Rogue", purpose="nonsense"))
+    with pytest.raises(IntegrityError):
+        db.commit()
+    db.rollback()
+
+
+def test_cluster_list_filters_by_purpose(http_env):
+    client, db, set_user = http_env["client"], http_env["db"], http_env["set_user"]
+    set_user(_purpose_admin(db))
+    for name, purpose in [("A-both", "both"), ("B-train", "training"), ("C-assess", "assessment")]:
+        assert client.post("/api/clusters", json={"name": name, "purpose": purpose}).status_code == 201
+
+    names = lambda r: sorted(c["name"] for c in r.json())
+    assert names(client.get("/api/clusters")) == ["A-both", "B-train", "C-assess"]
+    assert names(client.get("/api/clusters", params={"purpose": "training"})) == ["A-both", "B-train"]
+    assert names(client.get("/api/clusters", params={"purpose": "assessment"})) == ["A-both", "C-assess"]
+    assert client.get("/api/clusters", params={"purpose": "bogus"}).status_code == 422
+
+
+def test_assignment_rejected_for_training_only_cluster(http_env, sample_mcq_config):
+    client, db, set_user = http_env["client"], http_env["db"], http_env["set_user"]
+    set_user(_purpose_admin(db))
+    _purpose_assessment(db, sample_mcq_config)
+
+    train = client.post("/api/clusters", json={"name": "Train Only", "purpose": "training"}).json()["id"]
+    blocked = client.post("/api/assignments", json={"cluster_id": train, "assessment_id": 501, "deadline": _future()})
+    assert blocked.status_code == 400
+    assert "training-only" in blocked.json()["detail"]
+
+    for purpose in ("both", "assessment"):
+        cid = client.post("/api/clusters", json={"name": f"ok-{purpose}", "purpose": purpose}).json()["id"]
+        ok = client.post("/api/assignments", json={"cluster_id": cid, "assessment_id": 501, "deadline": _future()})
+        assert ok.status_code == 201
+
+
+def test_cluster_cannot_become_training_only_with_active_assignment(http_env, sample_mcq_config):
+    client, db, set_user = http_env["client"], http_env["db"], http_env["set_user"]
+    set_user(_purpose_admin(db))
+    _purpose_assessment(db, sample_mcq_config)
+
+    cid = client.post("/api/clusters", json={"name": "Busy"}).json()["id"]
+    asg = client.post("/api/assignments", json={"cluster_id": cid, "assessment_id": 501, "deadline": _future()})
+    assert asg.status_code == 201
+
+    blocked = client.put(f"/api/clusters/{cid}", json={"purpose": "training"})
+    assert blocked.status_code == 409
+    assert client.get(f"/api/clusters/{cid}").json()["purpose"] == "both"
+
+    # Switching to assessment-only is always allowed
+    assert client.put(f"/api/clusters/{cid}", json={"purpose": "assessment"}).json()["purpose"] == "assessment"
+
+    # Once the assignment is deactivated the training-only switch is allowed
+    assert client.post(f"/api/assignments/{asg.json()['id']}/deactivate").status_code == 200
+    done = client.put(f"/api/clusters/{cid}", json={"purpose": "training"})
+    assert done.status_code == 200
+    assert done.json()["purpose"] == "training"
+
+
+def test_update_without_purpose_leaves_it_unchanged(http_env):
+    client, db, set_user = http_env["client"], http_env["db"], http_env["set_user"]
+    set_user(_purpose_admin(db))
+    cid = client.post("/api/clusters", json={"name": "Keep", "purpose": "assessment"}).json()["id"]
+    upd = client.put(f"/api/clusters/{cid}", json={"description": "renamed desc"})
+    assert upd.status_code == 200
+    assert upd.json()["purpose"] == "assessment"
+
+
+def test_reactivation_skips_training_only_clusters(http_env, sample_mcq_config):
+    from app.services.cluster_service import (
+        reactivate_assignments_for_cluster,
+        reactivate_assignments_for_assessment,
+    )
+
+    client, db, set_user = http_env["client"], http_env["db"], http_env["set_user"]
+    set_user(_purpose_admin(db))
+    _purpose_assessment(db, sample_mcq_config)
+
+    cid = client.post("/api/clusters", json={"name": "Was Busy"}).json()["id"]
+    asg = client.post("/api/assignments", json={"cluster_id": cid, "assessment_id": 501, "deadline": _future()}).json()
+    client.post(f"/api/assignments/{asg['id']}/deactivate")
+    client.put(f"/api/clusters/{cid}", json={"purpose": "training"})
+
+    db.expire_all()
+    assert reactivate_assignments_for_cluster(db, cid) == 0
+    assert reactivate_assignments_for_assessment(db, 501) == 0
+    db.commit()
+    assert db.query(Assignment).filter_by(id=asg["id"]).one().is_active is False
+
+
+def test_cluster_purpose_migration_adds_column_and_fixes_testing():
+    """Runs the real migration against a pre-purpose clusters table."""
+    import importlib.util
+    import pathlib
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+    from sqlalchemy import text
+
+    path = pathlib.Path(__file__).resolve().parents[1] / "alembic" / "versions" / "m6n7o8p9q0r1_add_cluster_purpose.py"
+    spec = importlib.util.spec_from_file_location("mig_purpose", path)
+    mig = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mig)
+
+    engine = create_engine("sqlite:///:memory:", poolclass=StaticPool, connect_args={"check_same_thread": False})
+    with engine.begin() as conn:
+        conn.execute(text("CREATE TABLE clusters (id INTEGER PRIMARY KEY, name VARCHAR(255) NOT NULL, is_archived BOOLEAN NOT NULL DEFAULT 0)"))
+        conn.execute(text("INSERT INTO clusters (id, name, is_archived) VALUES (1,'Testing',0),(2,'Testing',1),(3,'Other',0)"))
+        with Operations.context(MigrationContext.configure(conn)):
+            mig.upgrade()
+            mig.upgrade()  # idempotent when the column already exists
+        rows = dict(conn.execute(text("SELECT id, purpose FROM clusters")).fetchall())
+
+    assert rows == {1: "assessment", 2: "both", 3: "both"}
+    assert mig.revision == "m6n7o8p9q0r1"
+    assert mig.down_revision == "l5m6n7o8p9q0"

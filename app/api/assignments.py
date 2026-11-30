@@ -74,9 +74,20 @@ def create_assignment(
     Admin/HR only: Creates a new cohort assignment for a published assessment and
     atomically fans out enrollments to all active roster members in one transaction.
     """
-    cluster = db.query(Cluster).filter_by(id=payload.cluster_id, is_archived=False).first()
+    # Row lock serialises with PUT /clusters/{id} so a concurrent switch to training-only can't slip past.
+    cluster = (
+        db.query(Cluster)
+        .filter_by(id=payload.cluster_id, is_archived=False)
+        .with_for_update()
+        .first()
+    )
     if not cluster:
         raise HTTPException(status_code=404, detail="Target cluster not found or archived.")
+    if cluster.purpose == "training":
+        raise HTTPException(
+            status_code=400,
+            detail="This cluster is training-only and can't receive assessments.",
+        )
 
     now = datetime.now(timezone.utc)
     normalized_deadline = utc(payload.deadline) if payload.deadline is not None else None

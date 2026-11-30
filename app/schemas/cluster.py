@@ -15,6 +15,9 @@ ClusterScope = Literal[
 ]
 
 
+ClusterPurpose = Literal["both", "training", "assessment"]
+
+
 def _normalize_scope_inputs(
     dynamic_scope: Optional[str],
     dynamic_scopes: Optional[List[str]],
@@ -50,6 +53,7 @@ class ClusterCreate(BaseModel):
     dynamic_scope: ClusterScope = "custom"
     dynamic_scopes: Optional[List[ClusterScope]] = None
     joined_on_or_after: Optional[date] = None
+    purpose: ClusterPurpose = "both"
     employee_ids: Optional[List[int]] = None
 
     @field_validator("name", mode="before")
@@ -78,6 +82,7 @@ class ClusterUpdate(BaseModel):
     dynamic_scope: Optional[ClusterScope] = None
     dynamic_scopes: Optional[List[ClusterScope]] = None
     joined_on_or_after: Optional[date] = None
+    purpose: Optional[ClusterPurpose] = None
 
     @field_validator("name", mode="before")
     @classmethod
@@ -124,11 +129,18 @@ class ClusterResponse(BaseModel):
     dynamic_scope: str = "custom"
     dynamic_scopes: List[str] = Field(default_factory=list)
     joined_on_or_after: Optional[date] = None
+    purpose: ClusterPurpose = "both"
     is_archived: bool
     member_count: int = 0
     active_assignments_count: int = 0
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
+
+    @field_validator("purpose", mode="before")
+    @classmethod
+    def default_missing_purpose(cls, v):
+        # Unsaved/legacy objects have no value yet; they behave as 'both'.
+        return v or "both"
 
     @field_validator("dynamic_scopes", mode="before")
     @classmethod

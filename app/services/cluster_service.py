@@ -92,7 +92,7 @@ def fan_out_cluster(
     roster members using set-based SQL operations (no N+1 query loops).
     When ``target_employee_id`` is provided, scopes operations strictly to that member.
     """
-    if cluster.is_archived:
+    if cluster.is_archived or cluster.purpose == "training":
         return 0
 
     if now is None:
@@ -727,6 +727,7 @@ def reactivate_assignments_for_cluster(
             Assignment.cluster_id == cluster_id,
             Assignment.is_active == False,
             Cluster.is_archived == False,
+            Cluster.purpose != "training",
             Assessment.status == "published",
         )
         .all()
@@ -748,6 +749,7 @@ def reactivate_assignments_for_assessment(
             Assignment.assessment_id == assessment_id,
             Assignment.is_active == False,
             Cluster.is_archived == False,
+            Cluster.purpose != "training",
             Assessment.status == "published",
         )
         .all()
