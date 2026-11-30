@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 import logging
 import uuid
-from typing import List, Optional
+from typing import List, Literal, Optional
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, status
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
@@ -114,6 +114,7 @@ def create_cluster(
         dynamic_scope=payload.dynamic_scope,
         dynamic_scopes=payload.dynamic_scopes,
         joined_on_or_after=payload.joined_on_or_after,
+        purpose=payload.purpose,
         created_by=current_user.id,
     )
     db.add(cluster)
@@ -154,7 +155,7 @@ def create_cluster(
         entity_type="cluster",
         entity_id=cluster.id,
         entity_name=cluster.name,
-        summary=f"Created {cluster.dynamic_scope} cluster '{cluster.name}'",
+        summary=f"Created {cluster.dynamic_scope} cluster '{cluster.name}' (purpose={cluster.purpose})",
         request=request,
     )
 
@@ -166,6 +167,13 @@ def create_cluster(
 @router.get("", response_model=List[ClusterResponse])
 def list_clusters(
     include_archived: bool = Query(False),
+    purpose: Optional[Literal["training", "assessment"]] = Query(
+        None,
+        description=(
+            "Only clusters usable for this module: 'training' returns training + both, "
+            "'assessment' returns assessment + both. Omit to list every cluster."
+        ),
+    ),
     db: Session = Depends(get_db),
     current_user: User = Depends(require_assessment_admin),
 ):
@@ -173,6 +181,8 @@ def list_clusters(
     query = db.query(Cluster)
     if not include_archived:
         query = query.filter(Cluster.is_archived == False)
+    if purpose:
+        query = query.filter(Cluster.purpose.in_([purpose, "both"]))
 
     clusters = query.order_by(Cluster.name.asc()).all()
     if not clusters:
@@ -423,6 +433,26 @@ def update_cluster(
     old_scopes = list(cluster.effective_scopes)
     old_join_date = cluster.joined_on_or_after
 
+    old_purpose = cluster.purpose or "both"
+    if payload.purpose is not None and payload.purpose != old_purpose:
+        # A training-only cluster must never hold live assessment assignments.
+        if payload.purpose == "training":
+            live_assessments = (
+                db.query(func.count(Assignment.id))
+                .filter(Assignment.cluster_id == cluster.id, Assignment.is_active == True)
+                .scalar()
+                or 0
+            )
+            if live_assessments:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"Cannot make this cluster training-only: it has {live_assessments} "
+                        "active assessment assignment(s). Deactivate them first."
+                    ),
+                )
+        cluster.purpose = payload.purpose
+
     if payload.name and payload.name != cluster.name:
         collision = (
             db.query(Cluster)
@@ -481,6 +511,8 @@ def update_cluster(
         reconcile_dynamic_cluster(db, cluster)
 
     summary_text = f"Updated cluster '{cluster.name}' (scope={cluster.dynamic_scope})"
+    if cluster.purpose != old_purpose:
+        summary_text += f" purpose {old_purpose} -> {cluster.purpose}"
     if converted_to_custom:
         summary_text = f"Converted cluster '{cluster.name}' from dynamic ({','.join(old_scopes)}) to custom; preserved existing roster"
 
