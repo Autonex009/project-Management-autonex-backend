@@ -14,6 +14,8 @@ from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, BackgroundTasks
 from pydantic import BaseModel, Field
+
+from app.utils.excel_export import build_excel_bytes, export_db_guard, run_single_flight_export
 from sqlalchemy.orm import Session
 from sqlalchemy import func, or_, case
 
@@ -250,6 +252,104 @@ def _load_reference_maps(db: Session, records: List[WeeklyCompensationRecord]) -
     return emp_map, proj_map, user_map
 
 
+def _build_filtered_weekly_comp_query(
+    db: Session,
+    current_user: User,
+    month: str,
+    status: Optional[str] = None,
+    week: Optional[int] = None,
+    employee_id: Optional[int] = None,
+    project_id: Optional[int] = None,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    day_of_week: Optional[str] = None,
+):
+    """Build the role-scoped, attribute-filtered WeeklyCompensationRecord query."""
+    query = db.query(WeeklyCompensationRecord).filter(WeeklyCompensationRecord.payroll_month == month)
+
+    # Annotators / Employees can only view their own shifts
+    if current_user.role == "employee":
+        query = query.filter(WeeklyCompensationRecord.employee_id == current_user.employee_id)
+    elif current_user.role in ("pm", "team_lead") and not project_scope.has_full_access(current_user):
+        manageable = project_scope.get_manageable_employee_ids(db, current_user, exclude_self=False)
+        if manageable is not None:
+            if not manageable:
+                query = query.filter(WeeklyCompensationRecord.id == -1)
+            elif employee_id:
+                if employee_id not in manageable:
+                    query = query.filter(WeeklyCompensationRecord.id == -1)
+                else:
+                    query = query.filter(WeeklyCompensationRecord.employee_id == employee_id)
+            else:
+                query = query.filter(WeeklyCompensationRecord.employee_id.in_(manageable))
+    elif employee_id:
+        query = query.filter(WeeklyCompensationRecord.employee_id == employee_id)
+
+    if project_id:
+        query = query.filter(WeeklyCompensationRecord.project_id == project_id)
+    if status and status != "all":
+        query = query.filter(WeeklyCompensationRecord.status == status)
+    if week:
+        query = query.filter(WeeklyCompensationRecord.week_number == week)
+    if start_date:
+        query = query.filter(WeeklyCompensationRecord.work_date >= start_date)
+    if end_date:
+        query = query.filter(WeeklyCompensationRecord.work_date <= end_date)
+
+    # Day of week filter (Sat: 6, Sun: 7 in ISO DOW where Mon=1, Sun=7)
+    if day_of_week and day_of_week != "all":
+        dow = day_of_week.lower().strip()
+        if dow in ("sat", "saturday"):
+            query = query.filter(func.extract("isodow", WeeklyCompensationRecord.work_date) == 6)
+        elif dow in ("sun", "sunday"):
+            query = query.filter(func.extract("isodow", WeeklyCompensationRecord.work_date) == 7)
+
+    return query
+
+
+def _apply_search_filter(db: Session, query, search: Optional[str]):
+    """Filter WeeklyCompensationRecord query by employee name/designation or project name."""
+    if not (search and search.strip()):
+        return query, False
+
+    term = f"%{search.strip()}%"
+    emp_ids = [
+        e[0] for e in db.query(Employee.id).filter(
+            or_(Employee.name.ilike(term), Employee.designation.ilike(term))
+        ).all()
+    ]
+    proj_ids = [
+        p[0] for p in db.query(DailySheet.id).filter(
+            or_(DailySheet.name.ilike(term), DailySheet.batch_name.ilike(term))
+        ).all()
+    ]
+    match_conditions = []
+    if emp_ids:
+        match_conditions.append(WeeklyCompensationRecord.employee_id.in_(emp_ids))
+    if proj_ids:
+        match_conditions.append(WeeklyCompensationRecord.project_id.in_(proj_ids))
+
+    if match_conditions:
+        return query.filter(or_(*match_conditions)), True
+    return query.filter(WeeklyCompensationRecord.id == -1), True
+
+
+def _format_export_date(work_date) -> str:
+    if not work_date:
+        return "—"
+    return f"{work_date.strftime('%b')} {work_date.day}, {work_date.strftime('%a')}"
+
+
+def _format_export_status(status: str, is_payroll_finalized: bool) -> str:
+    if status == "payroll_locked" or (status == "approved" and is_payroll_finalized):
+        return "Payroll Locked"
+    if status == "approved":
+        return "Approved"
+    if status == "rejected":
+        return "Rejected"
+    return "Pending"
+
+
 # --- REST Endpoints ---
 
 @router.get("", response_model=WeeklyCompMonthSummary)
@@ -291,45 +391,18 @@ def list_weekly_compensation(
     if not isinstance(page_size, int):
         page_size = None
 
-    query = db.query(WeeklyCompensationRecord).filter(WeeklyCompensationRecord.payroll_month == month)
-
-    # Annotators / Employees can only view their own shifts
-    if current_user.role == "employee":
-        query = query.filter(WeeklyCompensationRecord.employee_id == current_user.employee_id)
-    elif current_user.role in ("pm", "team_lead") and not project_scope.has_full_access(current_user):
-        manageable = project_scope.get_manageable_employee_ids(db, current_user, exclude_self=False)
-        if manageable is not None:
-            if not manageable:
-                query = query.filter(WeeklyCompensationRecord.id == -1)
-            else:
-                if employee_id:
-                    if employee_id not in manageable:
-                        query = query.filter(WeeklyCompensationRecord.id == -1)
-                    else:
-                        query = query.filter(WeeklyCompensationRecord.employee_id == employee_id)
-                else:
-                    query = query.filter(WeeklyCompensationRecord.employee_id.in_(manageable))
-    elif employee_id:
-        query = query.filter(WeeklyCompensationRecord.employee_id == employee_id)
-
-    if project_id:
-        query = query.filter(WeeklyCompensationRecord.project_id == project_id)
-    if status and status != "all":
-        query = query.filter(WeeklyCompensationRecord.status == status)
-    if week:
-        query = query.filter(WeeklyCompensationRecord.week_number == week)
-    if start_date:
-        query = query.filter(WeeklyCompensationRecord.work_date >= start_date)
-    if end_date:
-        query = query.filter(WeeklyCompensationRecord.work_date <= end_date)
-
-    # Day of week filter (Sat: 6, Sun: 7 in ISO DOW where Mon=1, Sun=7)
-    if day_of_week and day_of_week != "all":
-        dow = day_of_week.lower().strip()
-        if dow in ("sat", "saturday"):
-            query = query.filter(func.extract("isodow", WeeklyCompensationRecord.work_date) == 6)
-        elif dow in ("sun", "sunday"):
-            query = query.filter(func.extract("isodow", WeeklyCompensationRecord.work_date) == 7)
+    query = _build_filtered_weekly_comp_query(
+        db=db,
+        current_user=current_user,
+        month=month,
+        status=status,
+        week=week,
+        employee_id=employee_id,
+        project_id=project_id,
+        start_date=start_date,
+        end_date=end_date,
+        day_of_week=day_of_week,
+    )
 
     # 1. Single-query month stats aggregation (0.001s, ANSI SQL case & index-backed)
     stats_query = query.with_entities(
@@ -369,31 +442,8 @@ def list_weekly_compensation(
     total_payable_sec = int(stats_row[5] or 0)
 
     # 2. Search filter across employee name, designation, and project name in SQL
-    if search and search.strip():
-        term = f"%{search.strip()}%"
-        emp_ids = [
-            e[0] for e in db.query(Employee.id).filter(
-                or_(Employee.name.ilike(term), Employee.designation.ilike(term))
-            ).all()
-        ]
-        proj_ids = [
-            p[0] for p in db.query(DailySheet.id).filter(
-                or_(DailySheet.name.ilike(term), DailySheet.batch_name.ilike(term))
-            ).all()
-        ]
-        match_conditions = []
-        if emp_ids:
-            match_conditions.append(WeeklyCompensationRecord.employee_id.in_(emp_ids))
-        if proj_ids:
-            match_conditions.append(WeeklyCompensationRecord.project_id.in_(proj_ids))
-
-        if match_conditions:
-            query = query.filter(or_(*match_conditions))
-        else:
-            query = query.filter(WeeklyCompensationRecord.id == -1)
-        total_filtered = query.count()
-    else:
-        total_filtered = total_records
+    query, has_search = _apply_search_filter(db, query, search)
+    total_filtered = query.count() if has_search else total_records
 
     # 3. SQL Pre-Pagination: Limit and offset strictly in PostgreSQL (< 3ms)
     cur_page = page or 1
@@ -446,6 +496,137 @@ def list_weekly_compensation(
         total_filtered_records=total_filtered,
         records=serialized,
     )
+
+
+@router.get("/export")
+def export_weekly_compensation_excel(
+    month: str = Query(..., pattern=r"^\d{4}-\d{2}$", description="Month in YYYY-MM format"),
+    status: Optional[str] = Query(None, description="Filter by status (pending, approved, rejected, payroll_locked)"),
+    week: Optional[int] = Query(None, description="Filter by calendar week number"),
+    employee_id: Optional[int] = Query(None, description="Filter by specific employee"),
+    project_id: Optional[int] = Query(None, description="Filter by project/daily sheet id"),
+    start_date: Optional[str] = Query(None, description="Filter by start date (YYYY-MM-DD)"),
+    end_date: Optional[str] = Query(None, description="Filter by end date (YYYY-MM-DD)"),
+    day_of_week: Optional[str] = Query(None, description="Filter by day of week ('sat', 'sun')"),
+    search: Optional[str] = Query(None, description="Filter by employee or project name"),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_role("admin", "hr", "pm", "team_lead", "employee")),
+):
+    """Export filtered weekly compensation records as an Excel (.xlsx) matching the UI table format."""
+    scope_key = "full" if project_scope.has_full_access(current_user) else f"user:{current_user.id}"
+    flight_key = (
+        "weekly_compensation",
+        scope_key,
+        month,
+        status,
+        week,
+        employee_id,
+        project_id,
+        start_date,
+        end_date,
+        day_of_week,
+        search,
+    )
+    headers = [
+        "Employee",
+        "Designation",
+        "Project",
+        "Date & Day",
+        "Check In – Out",
+        "Encord Time",
+        "Final Time",
+        "Payout (INR)",
+        "Audit Note",
+        "Status",
+    ]
+
+    def _produce():
+        with export_db_guard(db):
+            query = _build_filtered_weekly_comp_query(
+                db=db,
+                current_user=current_user,
+                month=month,
+                status=status,
+                week=week,
+                employee_id=employee_id,
+                project_id=project_id,
+                start_date=start_date,
+                end_date=end_date,
+                day_of_week=day_of_week,
+            )
+            query, _ = _apply_search_filter(db, query, search)
+
+            records = query.order_by(
+                WeeklyCompensationRecord.work_date.desc(),
+                WeeklyCompensationRecord.id.desc(),
+            ).all()
+
+            emp_map, proj_map, _ = _load_reference_maps(db, records)
+            finalized_run = (
+                db.query(PayrollRun.id)
+                .filter(PayrollRun.month == month, PayrollRun.status == "finalized")
+                .first()
+            )
+            is_payroll_finalized = finalized_run is not None
+
+            excel_rows = []
+            for r in records:
+                emp = emp_map.get(r.employee_id)
+                proj = proj_map.get(r.project_id) if r.project_id else None
+
+                emp_name = emp.name if emp and emp.name else f"Employee #{r.employee_id}"
+                designation = emp.designation if emp and emp.designation else "—"
+                project_name = (proj.batch_name or proj.name) if proj else "—"
+                date_day = _format_export_date(r.work_date)
+                check_in_out = (
+                    _format_seconds(r.portal_duration_seconds)
+                    if r.portal_duration_seconds is not None
+                    else "Missed Out"
+                )
+                encord_time = (
+                    _format_seconds(r.encord_duration_seconds)
+                    if r.encord_duration_seconds and r.encord_duration_seconds > 0
+                    else "—"
+                )
+                final_time = f"{r.final_duration_seconds / 3600.0:.1f}h"
+                payout_val = round(float(r.effective_payout), 2)
+                audit_note = r.edit_note if r.edit_note else "—"
+                status_label = _format_export_status(r.status, is_payroll_finalized)
+
+                excel_rows.append([
+                    emp_name,
+                    designation,
+                    project_name,
+                    date_day,
+                    check_in_out,
+                    encord_time,
+                    final_time,
+                    payout_val,
+                    audit_note,
+                    status_label,
+                ])
+
+        filename_parts = ["weekly_compensation", month]
+        if start_date and end_date:
+            filename_parts.append(f"{start_date}_to_{end_date}")
+        elif start_date:
+            filename_parts.append(f"from_{start_date}")
+        elif end_date:
+            filename_parts.append(f"to_{end_date}")
+        if status and status != "all":
+            filename_parts.append(status)
+        filename = "_".join(filename_parts) + ".xlsx"
+
+        content = build_excel_bytes(
+            "Weekly Compensation",
+            headers,
+            excel_rows,
+            number_formats={8: "₹#,##0.##"},
+            max_width=42,
+        )
+        return content, filename
+
+    return run_single_flight_export(flight_key, _produce)
 
 
 @router.get("/{id}", response_model=WeeklyCompRecordResponse)
