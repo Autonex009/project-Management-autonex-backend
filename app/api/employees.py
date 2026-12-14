@@ -4,7 +4,8 @@ from typing import Optional
 from uuid import uuid4
 import logging
 import os
-from app.utils.business_time import today_ist
+from app.utils.business_time import IST, today_ist
+from app.utils.excel_export import build_excel_bytes, export_db_guard, run_single_flight_export
 from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Query, Request, UploadFile
 
 import hmac
@@ -546,17 +547,12 @@ def list_employees(
             )
         )
     return query.order_by(Employee.id.desc()).all()
-@router.get("/paginated", response_model=dict, dependencies=[Depends(require_role("admin", "pm"))])
-def list_employees_paginated(
-    page: int = Query(1, ge=1),
-    limit: int = Query(10, ge=1, le=100),
-    status: str = None,
+def _build_filtered_employees_query(
+    db: Session,
+    current_user: User,
+    status: Optional[str] = None,
     include_archived: bool = False,
-    search: Optional[str] = Query(
-        default=None,
-        max_length=200,
-        description="Substring match on name, email or Encord ID (case-insensitive).",
-    ),
+    search: Optional[str] = None,
     col_type: Optional[str] = None,
     col_designation: Optional[str] = None,
     skill: Optional[str] = None,
@@ -568,16 +564,12 @@ def list_employees_paginated(
     office_floor: Optional[str] = None,
     col_work_model: Optional[str] = None,
     team_only: bool = False,
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
 ):
     query = db.query(Employee)
 
     if team_only:
-        from app.models.allocation import Allocation
-        from app.models.project import DailySheet
         from app.services.project_scope import get_authorized_project_ids, has_full_access
-        
+
         if not has_full_access(current_user):
             scoped_project_ids = get_authorized_project_ids(db, current_user)
             if scoped_project_ids:
@@ -585,25 +577,23 @@ def list_employees_paginated(
                     db.query(Allocation.employee_id)
                     .filter(
                         Allocation.sub_project_id.in_(scoped_project_ids),
-                        Allocation.is_active == True
+                        Allocation.is_active == True,
                     )
                     .subquery()
                 )
                 query = query.filter(Employee.id.in_(alloc_subq))
             else:
                 query = query.filter(Employee.id == -1)
-    
+
     if search and search.strip():
-        # To search by project or manager, we need to join Allocation, DailySheet, MainProject, SubProject
-        from app.models.allocation import Allocation
         from app.models.project import DailySheet
         from app.models.parent_project import MainProject
         from app.models.sub_project import SubProject as HierarchySubProject
         from sqlalchemy.orm import aliased
-        
+
         MainProjectManager = aliased(Employee)
         HierarchyManager = aliased(Employee)
-        
+
         query = query.outerjoin(
             Allocation, (Allocation.employee_id == Employee.id) & (Allocation.is_active == True)
         ).outerjoin(
@@ -617,7 +607,7 @@ def list_employees_paginated(
         ).outerjoin(
             HierarchyManager, HierarchySubProject.pm_id == HierarchyManager.id
         )
-        
+
         term = f"%{search.strip()}%"
         query = query.filter(
             or_(
@@ -626,10 +616,9 @@ def list_employees_paginated(
                 func.trim(Employee.encord_id).ilike(term),
                 DailySheet.name.ilike(term),
                 MainProject.name.ilike(term),
-                HierarchySubProject.name.ilike(term)
+                HierarchySubProject.name.ilike(term),
             )
         )
-        # Prevent duplicates from joins
         query = query.distinct(Employee.id)
 
     if col_type:
@@ -661,22 +650,20 @@ def list_employees_paginated(
             query = query.filter(or_(*desig_conditions))
 
     if col_work_model:
-        wm_conditions = []
-        for wm in [x.strip().upper() for x in col_work_model.split(",")]:
-            wm_conditions.append(func.upper(Employee.work_model) == wm)
+        wm_conditions = [func.upper(Employee.work_model) == wm for wm in [x.strip().upper() for x in col_work_model.split(",")]]
         if wm_conditions:
             query = query.filter(or_(*wm_conditions))
 
     if designation:
-        # Exact match for the designation tab filter
         desigs = [d.strip() for d in designation.split(",")]
         query = query.filter(Employee.designation.in_(desigs))
 
     if skill:
         from sqlalchemy import cast, String
-        skill_conditions = []
-        for s in [x.strip() for x in skill.split(",")]:
-            skill_conditions.append(cast(Employee.skills, String).ilike(f'%"{s}"%'))
+        skill_conditions = [
+            cast(Employee.skills, String).ilike(f'%"{s}"%')
+            for s in [x.strip() for x in skill.split(",")]
+        ]
         if skill_conditions:
             query = query.filter(or_(*skill_conditions))
 
@@ -693,60 +680,77 @@ def list_employees_paginated(
         matching_emp_ids = [r[0] for r in checkin_q.all() if r[0]]
         query = query.filter(Employee.id.in_(matching_emp_ids if matching_emp_ids else [-1]))
 
-    from app.models.leave import Leave
-    from app.models.allocation import Allocation
     today = today_ist()
     on_leave_ids = db.query(Leave.employee_id).filter(
         Leave.start_date <= today,
         Leave.end_date >= today,
-        Leave.status != "rejected"
+        Leave.status != "rejected",
     ).distinct()
 
     allocated_employee_ids = db.query(Allocation.employee_id).filter(
         Allocation.is_active == True,
-        Allocation.employee_id.isnot(None)
+        Allocation.employee_id.isnot(None),
     ).distinct()
 
     if status == "idle":
         query = query.filter(
             Employee.status != "archived",
             Employee.id.notin_(allocated_employee_ids),
-            Employee.id.notin_(on_leave_ids)
+            Employee.id.notin_(on_leave_ids),
         )
     elif status == "inactive":
         query = query.filter(
             Employee.status != "archived",
-            Employee.id.in_(on_leave_ids)
+            Employee.id.in_(on_leave_ids),
         )
     elif status == "active":
         query = query.filter(
             Employee.status != "archived",
             Employee.id.notin_(on_leave_ids),
-            Employee.id.in_(allocated_employee_ids)
+            Employee.id.in_(allocated_employee_ids),
         )
     elif status == "archived":
         query = query.filter(Employee.status == "archived")
     elif not include_archived:
         query = query.filter(Employee.status != "archived")
-    
-    total = query.count()
+
     if sort_by == "name-asc":
         query = query.order_by(Employee.name.asc())
     elif sort_by == "name-desc":
         query = query.order_by(Employee.name.desc())
     else:
         query = query.order_by(Employee.id.desc())
-        
-    items = query.offset((page - 1) * limit).limit(limit).all()
-    
-    # Compute `assigned_projects` and `managers` for the 10 fetched items
+
+    return query, on_leave_ids
+
+
+def _hydrate_employee_items(
+    db: Session,
+    items: list[Employee],
+    on_leave_ids,
+    include_full_schema: bool = True,
+) -> list[dict]:
     emp_ids = [e.id for e in items]
-    emp_dict = {e.id: EmployeeResponse.model_validate(e).model_dump(mode='json') for e in items}
-    
+    if include_full_schema:
+        emp_dict = {e.id: EmployeeResponse.model_validate(e).model_dump(mode="json") for e in items}
+    else:
+        emp_dict = {
+            e.id: {
+                "id": e.id,
+                "name": e.name,
+                "email": e.email,
+                "designation": e.designation,
+                "employee_type": e.employee_type,
+                "date_of_joining": e.date_of_joining.isoformat() if e.date_of_joining else None,
+                "work_model": e.work_model,
+                "status": e.status,
+            }
+            for e in items
+        }
+
     if emp_ids:
-        from app.models.allocation import Allocation
         from app.models.project import DailySheet
-        
+
         allocations = (
             db.query(Allocation)
             .filter(Allocation.employee_id.in_(emp_ids), Allocation.is_active == True)
@@ -762,7 +766,6 @@ def list_employees_paginated(
         )
         ds_by_id = {ds.id: ds for ds in daily_sheets}
 
-        # Pre-fetch candidate employee IDs across all relevant daily sheets (Law 7 Compliant: No MainProject fallback!)
         all_ds_ids = [ds.id for ds in daily_sheets]
         project_alloc_rows = (
             db.query(Allocation.sub_project_id, Allocation.employee_id, Allocation.role_tags)
@@ -777,7 +780,7 @@ def list_employees_paginated(
                     candidate_emp_ids.add(int(raw_id))
                 except (TypeError, ValueError):
                     pass
-        # Fast 1-index lookup of all team lead IDs in the company (prevents scanning 500 annotators)
+
         LEAD_TAG_TERMS = {"team lead", "lead", "tl"}
         company_lead_ids = {
             r[0] for r in db.query(Employee.id).filter(
@@ -791,7 +794,6 @@ def list_employees_paginated(
                 if is_tagged_lead or (a_emp_id in company_lead_ids):
                     candidate_emp_ids.add(a_emp_id)
 
-        # 1 batched query for designations & names of candidate managers/leads
         emp_meta = {}
         if candidate_emp_ids:
             records = db.query(Employee.id, Employee.name, Employee.designation).filter(
@@ -800,11 +802,11 @@ def list_employees_paginated(
             emp_meta = {
                 e.id: {
                     "name": e.name,
-                    "designation": (e.designation or "").strip().lower()
-                } for e in records
+                    "designation": (e.designation or "").strip().lower(),
+                }
+                for e in records
             }
 
-        # Pure in-memory resolution (0ms DB time)
         ds_pm_ids = {}
         ds_lead_ids = {}
         all_resolved_mgr_ids = set()
@@ -817,10 +819,7 @@ def list_employees_paginated(
                 except (TypeError, ValueError):
                     pass
 
-            # Filter out PMs demoted to lead
             pm_ids = {i for i in assigned_ids if emp_meta.get(i, {}).get("designation") not in LEAD_TAG_TERMS}
-            
-            # Leads: tagged in allocations or assigned occupants designated as leads
             lead_ids = {i for i in assigned_ids if emp_meta.get(i, {}).get("designation") in LEAD_TAG_TERMS}
             for sub_id, a_emp_id, role_tags in project_alloc_rows:
                 if sub_id == ds.id and a_emp_id:
@@ -841,19 +840,17 @@ def list_employees_paginated(
 
         for alloc in allocations:
             ds = ds_by_id.get(alloc.sub_project_id)
-            if not ds: continue
-            
+            if not ds:
+                continue
+
             proj_name = ds.name
             if proj_name not in emp_projects[alloc.employee_id]:
                 emp_projects[alloc.employee_id].append(proj_name)
 
-            p_ids = ds_pm_ids.get(ds.id, set())
-            l_ids = ds_lead_ids.get(ds.id, set())
-
-            for pid in p_ids:
+            for pid in ds_pm_ids.get(ds.id, set()):
                 if pid in mgr_by_id:
                     emp_pms[alloc.employee_id].add(mgr_by_id[pid])
-            for lid in l_ids:
+            for lid in ds_lead_ids.get(ds.id, set()):
                 if lid in mgr_by_id:
                     emp_leads[alloc.employee_id].add(mgr_by_id[lid])
 
@@ -865,8 +862,6 @@ def list_employees_paginated(
             pms_for_emp = emp_pms.get(eid, set())
             leads_for_emp = emp_leads.get(eid, set())
 
-            # Rule: if pms is there then only then show all pm no leads.
-            # If no pm or pms then show leads.
             if pms_for_emp:
                 e_dict["managers"] = sorted(list(pms_for_emp))
             elif leads_for_emp:
@@ -876,7 +871,7 @@ def list_employees_paginated(
             else:
                 e_dict["managers"] = []
 
-        active_admins = db.query(Employee).filter(Employee.designation.ilike('Admin'), Employee.status == 'active').all()
+        active_admins = db.query(Employee).filter(Employee.designation.ilike("Admin"), Employee.status == "active").all()
         admin_names = [a.name for a in active_admins]
 
         for eid, e_dict in emp_dict.items():
@@ -886,12 +881,7 @@ def list_employees_paginated(
             elif "program manager" in desig or desig == "pm":
                 e_dict["managers"] = admin_names.copy()
 
-    
-        # ── Today's check-in (time + floor) for the visible page only ────────────
-    # One batched query; never N+1. Used by the Employees table column that
-    # replaced Skills. Other list endpoints are left alone.
-    today = today_ist()
-    if emp_ids:
+        today = today_ist()
         today_checkins = (
             db.query(DailyCheckIn)
             .filter(
@@ -901,7 +891,6 @@ def list_employees_paginated(
             .all()
         )
         checkin_by_emp = {c.employee_id: c for c in today_checkins}
-
         on_leave_set = {r[0] for r in on_leave_ids.all()}
 
         for eid, e_dict in emp_dict.items():
@@ -917,11 +906,196 @@ def list_employees_paginated(
                 e_dict["today_checked_in_at"] = None
                 e_dict["today_office_floor"] = None
                 e_dict["today_work_mode"] = None
-    
-    # Convert dict values to a sorted list to match the original `items` order
-    final_items = [emp_dict[e.id] for e in items]
 
-    
+    return [emp_dict[e.id] for e in items]
+
+
+def _format_employee_date(val) -> str:
+    if not val:
+        return "—"
+    try:
+        d = date.fromisoformat(str(val)[:10])
+        return f"{d.strftime('%b')} {d.day}, {d.year}"
+    except Exception:
+        return str(val)
+
+
+def _format_employee_checkin(row: dict) -> str:
+    if row.get("is_on_leave"):
+        return "On Leave"
+    checked_in_at = row.get("today_checked_in_at")
+    if not checked_in_at:
+        return "—"
+    try:
+        dt = datetime.fromisoformat(str(checked_in_at).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        time_str = dt.astimezone(IST).strftime("%I:%M %p").lstrip("0")
+    except Exception:
+        time_str = str(checked_in_at)
+    work_mode = row.get("today_work_mode")
+    floor = row.get("today_office_floor")
+    if work_mode == "WFO" and floor:
+        return f"{time_str} · Floor {floor}"
+    if work_mode:
+        return f"{time_str} · {work_mode}"
+    return time_str
+
+
+@router.get("/export", dependencies=[Depends(require_role("admin", "pm"))])
+def export_employees_excel(
+    status: str = None,
+    include_archived: bool = False,
+    search: Optional[str] = Query(default=None, max_length=200),
+    col_type: Optional[str] = None,
+    col_designation: Optional[str] = None,
+    skill: Optional[str] = None,
+    designation: Optional[str] = None,
+    sort_by: Optional[str] = None,
+    time_filter: Optional[str] = None,
+    time_from: Optional[str] = None,
+    time_to: Optional[str] = None,
+    office_floor: Optional[str] = None,
+    col_work_model: Optional[str] = None,
+    team_only: bool = False,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Export filtered employees to Excel (.xlsx) matching the Employees table."""
+    scope_key = f"user:{current_user.id}" if team_only else "all"
+    flight_key = (
+        "employees",
+        scope_key,
+        status,
+        include_archived,
+        search,
+        col_type,
+        col_designation,
+        skill,
+        designation,
+        sort_by,
+        time_filter,
+        time_from,
+        time_to,
+        office_floor,
+        col_work_model,
+        team_only,
+    )
+
+    headers = [
+        "Employee",
+        "Email",
+        "Designation",
+        "Type",
+        "Date of Joining",
+        "Work Model",
+        "Reporting Manager",
+        "Today's Check-in",
+        "Assigned Projects",
+        "Status",
+    ]
+
+    def _produce():
+        with export_db_guard(db):
+            query, on_leave_ids = _build_filtered_employees_query(
+                db=db,
+                current_user=current_user,
+                status=status,
+                include_archived=include_archived,
+                search=search,
+                col_type=col_type,
+                col_designation=col_designation,
+                skill=skill,
+                designation=designation,
+                sort_by=sort_by,
+                time_filter=time_filter,
+                time_from=time_from,
+                time_to=time_to,
+                office_floor=office_floor,
+                col_work_model=col_work_model,
+                team_only=team_only,
+            )
+            items = query.all()
+            rows_data = _hydrate_employee_items(db, items, on_leave_ids, include_full_schema=False)
+
+        excel_rows = []
+        for row in rows_data:
+            managers = row.get("managers") or []
+            assigned_projects = row.get("assigned_projects") or []
+            row_status = (row.get("status") or "").lower()
+            if row_status == "inactive":
+                proj_display = "—"
+            elif not assigned_projects:
+                proj_display = "Idle"
+            else:
+                proj_display = ", ".join(assigned_projects)
+
+            excel_rows.append([
+                row.get("name") or "—",
+                row.get("email") or "—",
+                row.get("designation") or "—",
+                row.get("employee_type") or "—",
+                _format_employee_date(row.get("date_of_joining")),
+                row.get("work_model") or "WFO",
+                ", ".join(managers) if managers else "—",
+                _format_employee_checkin(row),
+                proj_display,
+                (row.get("status") or "active").title(),
+            ])
+
+        filename = f"employees_{status}.xlsx" if status else "employees.xlsx"
+        return build_excel_bytes("Employees", headers, excel_rows), filename
+
+    return run_single_flight_export(flight_key, _produce)
+
+
+@router.get("/paginated", response_model=dict, dependencies=[Depends(require_role("admin", "pm"))])
+def list_employees_paginated(
+    page: int = Query(1, ge=1),
+    limit: int = Query(10, ge=1, le=100),
+    status: str = None,
+    include_archived: bool = False,
+    search: Optional[str] = Query(
+        default=None,
+        max_length=200,
+        description="Substring match on name, email or Encord ID (case-insensitive).",
+    ),
+    col_type: Optional[str] = None,
+    col_designation: Optional[str] = None,
+    skill: Optional[str] = None,
+    designation: Optional[str] = None,
+    sort_by: Optional[str] = None,
+    time_filter: Optional[str] = None,
+    time_from: Optional[str] = None,
+    time_to: Optional[str] = None,
+    office_floor: Optional[str] = None,
+    col_work_model: Optional[str] = None,
+    team_only: bool = False,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user)
+):
+    query, on_leave_ids = _build_filtered_employees_query(
+        db=db,
+        current_user=current_user,
+        status=status,
+        include_archived=include_archived,
+        search=search,
+        col_type=col_type,
+        col_designation=col_designation,
+        skill=skill,
+        designation=designation,
+        sort_by=sort_by,
+        time_filter=time_filter,
+        time_from=time_from,
+        time_to=time_to,
+        office_floor=office_floor,
+        col_work_model=col_work_model,
+        team_only=team_only,
+    )
+    total = query.count()
+    items = query.offset((page - 1) * limit).limit(limit).all()
+    final_items = _hydrate_employee_items(db, items, on_leave_ids)
+
     return {
         "items": final_items,
         "total": total,

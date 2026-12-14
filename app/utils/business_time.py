@@ -14,22 +14,22 @@ def today_ist() -> date:
 def calculate_business_days(start_date: date, num_days: int) -> date:
     """
     Calculates a future date by adding `num_days` business days.
-    Skips weekends (Saturday, Sunday) and any date present in FIXED_HOLIDAYS_2026.
+    Skips weekends (Saturday, Sunday) and any official fixed holiday for the date's year.
     """
-    from app.constants.leave_types import FIXED_HOLIDAYS_2026
-    
+    from app.constants.leave_types import is_fixed_holiday
+
     current_date = start_date
     days_added = 0
-    
+
     while days_added < num_days:
         current_date += timedelta(days=1)
         # Skip weekends (5 = Saturday, 6 = Sunday)
         if current_date.weekday() >= 5:
             continue
-        # Skip fixed holidays
-        if current_date in FIXED_HOLIDAYS_2026:
+        # Skip fixed holidays (year-aware)
+        if is_fixed_holiday(current_date):
             continue
-            
+
         days_added += 1
-        
+
     return current_date
