@@ -21,19 +21,24 @@ from app.models.employee import Employee
 from app.constants.leave_types import (
     ANNUAL_LEAVE_QUOTA,
     INTERN_MONTHLY_PAID_QUOTA,
-    FIXED_HOLIDAYS_2026,
-    FLOATER_DATES_2026,
     FIXED_HOLIDAYS_BY_YEAR,
     FLOATER_DATES_BY_YEAR,
     LEAVE_TYPE_LABELS,
+    SICK_LEAVE_2027_START,
     is_intern,
+    is_intern_or_contractor,
     is_non_working_day,
     is_weekend,
+    is_valid_floater_date,
+    get_floater_dates_for_year,
+    get_fixed_holiday_name,
+    get_floater_date_name,
     normalize_leave_type,
     get_leave_type_label,
     get_working_days_count,
     get_leave_quota,
 )
+from app.utils.business_time import today_ist
 from app.services.knowledge_service import search_policy as _search_policy
 
 logger = logging.getLogger(__name__)
@@ -46,88 +51,105 @@ def _count_working_days(start: date, end: date) -> int:
 
 
 # ── Tool: get_leave_balance ─────────────────────────────────────────
-def get_leave_balance(employee_id: int, db: Session) -> dict:
+def get_leave_balance(employee_id: int, db: Session, year: Optional[int] = None) -> dict:
     """
-    Compute the leave balance for an employee for the current year.
-    Mirrors the logic in MyLeavesPanel.jsx but server-side.
+    Compute the leave balance for an employee for `year` (defaults to current IST year).
+    Delegates to the unified payroll/leave classification engine so quotas,
+    proration, carry-forward, 2026 grace period, and intern monthly pooling match.
     """
-    current_year = date.today().year
+    from app.api.payroll import (
+        _classify_year_leaves,
+        _leaves_overlapping_year,
+        compute_carry_forward_paid_balance,
+        scope_intern_monthly_balances,
+    )
 
-    # Get the employee to check type (intern vs full-time)
+    now_date = today_ist()
+    current_year = year or now_date.year
+    current_month = now_date.month
+
     employee = db.query(Employee).filter(Employee.id == employee_id).first()
     if not employee:
         return {"error": f"Employee {employee_id} not found"}
 
-    employee_is_intern = is_intern(employee.employee_type)
+    employee_is_intern = is_intern_or_contractor(employee.employee_type)
+    year_start = date(current_year, 1, 1)
+    year_end = date(current_year, 12, 31)
+    fetch_start = date(2026, 1, 1) if current_year >= 2027 else year_start
 
-    # Get all approved leaves for this year
-    leaves = (
+    all_leaves = (
         db.query(Leave)
         .filter(
             Leave.employee_id == employee_id,
             Leave.status == "approved",
-            extract("year", Leave.start_date) == current_year,
+            Leave.start_date <= year_end,
+            Leave.end_date >= fetch_start,
         )
         .all()
     )
+    leaves = _leaves_overlapping_year(all_leaves, current_year) if current_year >= 2027 else all_leaves
 
-    # Count used days per type
-    used = {"paid": 0, "casual_sick": 0, "floater": 0}
-    intern_until = employee.converted_to_fulltime_at.date() if getattr(employee, "converted_to_fulltime_at", None) else None
-
-    for leave in leaves:
-        lt = normalize_leave_type(leave.leave_type)
-        if lt in used:
-            if not employee_is_intern and intern_until and leave.start_date < intern_until:
-                continue
-            is_half = (
-                getattr(leave, "is_half_day", False)
-                or getattr(leave, "leave_type", "") in ("first_half", "second_half", "half_day")
-            )
-            days = 0.5 if is_half else _count_working_days(leave.start_date, leave.end_date)
-            used[lt] += days
-
-    # Build balance
-    balance = {}
-    for leave_type, quota in ANNUAL_LEAVE_QUOTA.items():
-        effective_quota = get_leave_quota(
-            leave_type,
+    intern_until = (
+        employee.converted_to_fulltime_at.date()
+        if getattr(employee, "converted_to_fulltime_at", None)
+        else None
+    )
+    paid_quota = get_leave_quota(
+        "paid",
+        target_year=current_year,
+        employee_type=employee.employee_type,
+        converted_to_fulltime_at=getattr(employee, "converted_to_fulltime_at", None),
+        date_of_joining=getattr(employee, "date_of_joining", None),
+        created_at=getattr(employee, "created_at", None),
+    )
+    carry_forward_paid = (
+        compute_carry_forward_paid_balance(
+            historical_leaves=all_leaves,
             target_year=current_year,
             employee_type=employee.employee_type,
             converted_to_fulltime_at=getattr(employee, "converted_to_fulltime_at", None),
             date_of_joining=getattr(employee, "date_of_joining", None),
             created_at=getattr(employee, "created_at", None),
         )
-        if employee_is_intern and leave_type == "paid":
-            # Interns get 1 paid leave/month
-            effective_quota = INTERN_MONTHLY_PAID_QUOTA
-            # For monthly tracking, only count used this month
-            current_month = date.today().month
-            monthly_leaves = [
-                lv for lv in leaves
-                if normalize_leave_type(lv.leave_type) == "paid"
-                and lv.start_date.month == current_month
-            ]
-            monthly_used = sum(
-                0.5 if (getattr(lv, "is_half_day", False) or getattr(lv, "leave_type", "") in ("first_half", "second_half", "half_day")) else _count_working_days(lv.start_date, lv.end_date)
-                for lv in monthly_leaves
-            )
-            balance[leave_type] = {
-                "label": get_leave_type_label(leave_type),
-                "quota": effective_quota,
-                "used": monthly_used,
-                "remaining": max(0, effective_quota - monthly_used),
-                "note": "Monthly quota (resets each month)",
-            }
-        else:
-            balance[leave_type] = {
-                "label": get_leave_type_label(leave_type),
-                "quota": effective_quota,
-                "used": used.get(leave_type, 0),
-                "remaining": max(0, effective_quota - used.get(leave_type, 0)),
-            }
+        if current_year >= 2027 and not employee_is_intern
+        else 0.0
+    )
 
-    # Also count pending leaves
+    if current_year > now_date.year:
+        as_of_date = year_start
+    elif current_year == now_date.year:
+        as_of_date = now_date
+    else:
+        as_of_date = year_end
+
+    classification, raw_balances = _classify_year_leaves(
+        leaves,
+        current_year,
+        employee_is_intern,
+        intern_until,
+        paid_quota_override=paid_quota,
+        carry_forward_paid=carry_forward_paid,
+        as_of_date=as_of_date,
+    )
+
+    if employee_is_intern:
+        month_start = date(current_year, current_month, 1)
+        if current_month == 12:
+            month_end = date(current_year, 12, 31)
+        else:
+            month_end = date(current_year, current_month + 1, 1) - timedelta(days=1)
+        scope_intern_monthly_balances(raw_balances, classification, month_start, month_end)
+
+    balance = {}
+    for leave_type, info in raw_balances.items():
+        entry = {
+            "label": get_leave_type_label(leave_type),
+            **info,
+        }
+        if employee_is_intern and leave_type in ("paid", "floater"):
+            entry["note"] = "Monthly combined quota for Paid & Floater (resets each month)"
+        balance[leave_type] = entry
+
     pending = (
         db.query(Leave)
         .filter(
@@ -277,21 +299,20 @@ def get_my_projects(employee_id: int, db: Session) -> dict:
 # ── Tool: get_holidays ─────────────────────────────────────────────
 def get_holidays(year: int = None) -> dict:
     """Get fixed holidays and floater dates for the given year."""
+    today = today_ist()
     if year is None:
-        year = date.today().year
+        year = today.year
 
     fixed = FIXED_HOLIDAYS_BY_YEAR.get(year, frozenset())
     floaters = FLOATER_DATES_BY_YEAR.get(year, frozenset())
 
-    today = date.today()
-
     fixed_list = sorted([
-        {"date": d.isoformat(), "name": _get_holiday_name(d), "past": d < today}
+        {"date": d.isoformat(), "name": get_fixed_holiday_name(d), "past": d < today}
         for d in fixed
     ], key=lambda x: x["date"])
 
     floater_list = sorted([
-        {"date": d.isoformat(), "name": _get_floater_name(d), "past": d < today}
+        {"date": d.isoformat(), "name": get_floater_date_name(d), "past": d < today}
         for d in floaters
     ], key=lambda x: x["date"])
 
@@ -307,51 +328,6 @@ def get_holidays(year: int = None) -> dict:
         "total_fixed": len(fixed_list),
         "total_floaters": len(floater_list),
     }
-
-
-# Holiday name lookup
-_HOLIDAY_NAMES = {
-    (1, 1): "New Year's Day",
-    (1, 26): "Republic Day",
-    (3, 4): "Holi",
-    (5, 1): "Maharashtra Day",
-    (6, 26): "Muharram",
-    (8, 15): "Independence Day",
-    (9, 14): "Ganesh Chaturthi",
-    (10, 2): "Mahatma Gandhi Jayanti",
-    (11, 9): "Govardhan Puja",
-    (12, 25): "Christmas",
-}
-
-_FLOATER_NAMES = {
-    (1, 14): "Pongal / Makar Sankranti",
-    (1, 23): "Vasant Panchami",
-    (2, 15): "Maha Shivratri",
-    (2, 19): "Shivaji Jayanti",
-    (3, 19): "Ugadi / Gudi Padwa",
-    (3, 21): "Ramzan Eid",
-    (3, 31): "Mahavir Jayanti",
-    (4, 3): "Good Friday",
-    (4, 14): "Ambedkar Jayanti",
-    (5, 27): "Bakrid",
-    (8, 15): "Independence Day",
-    (8, 26): "Onam",
-    (8, 28): "Raksha Bandhan",
-    (9, 4): "Janmashtami",
-    (10, 20): "Dussehra",
-    (11, 8): "Diwali",
-    (11, 11): "Bhai Duj",
-    (11, 24): "Guru Nanak Jayanti",
-    (12, 23): "Hazarat Ali's Birthday",
-}
-
-
-def _get_holiday_name(d: date) -> str:
-    return _HOLIDAY_NAMES.get((d.month, d.day), f"Holiday ({d.isoformat()})")
-
-
-def _get_floater_name(d: date) -> str:
-    return _FLOATER_NAMES.get((d.month, d.day), f"Floater ({d.isoformat()})")
 
 
 # ── Tool: plan_leave ────────────────────────────────────────────────
@@ -488,21 +464,33 @@ def prepare_apply_leave(
     except ValueError:
         return {"error": "Invalid date format. Use YYYY-MM-DD."}
 
-    if start < date.today():
+    if start < today_ist():
         return {"error": "Cannot apply leave for past dates."}
 
     if end < start:
         return {"error": "End date must be on or after start date."}
 
     normalized_type = normalize_leave_type(leave_type)
-    if normalized_type in ("casual_sick", "casual", "sick"):
+    if normalized_type in ("casual_sick", "casual", "sick") and start < SICK_LEAVE_2027_START:
         return {
-            "error": "Sick / Casual leave is temporarily paused. Employees can only apply for Paid or Floater leave."
+            "error": "Sick / Casual leave is temporarily paused for 2026. Sick Leave (3 days/year) is available starting 01/01/2027."
         }
+    if normalized_type == "floater":
+        check_date = start
+        while check_date <= end:
+            if not is_valid_floater_date(check_date):
+                approved = sorted(get_floater_dates_for_year(check_date.year))
+                if not approved:
+                    return {"error": f"Floater leave is not configured for {check_date.year}."}
+                return {
+                    "error": f"{check_date} is not an approved floater holiday date for {check_date.year}."
+                }
+            check_date += timedelta(days=1)
+
     working_days = _count_working_days(start, end)
 
-    # Check balance
-    balance = get_leave_balance(employee_id, db)
+    # Check balance for the target leave year
+    balance = get_leave_balance(employee_id, db, year=start.year)
     if "error" in balance:
         return balance
 

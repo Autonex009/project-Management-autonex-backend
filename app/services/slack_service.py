@@ -378,15 +378,25 @@ def try_send_leave_applied_message(**kwargs) -> bool:
         return False
 
 
-def get_leave_balances_text(db, employee) -> str:
-    from app.constants.leave_types import is_intern_or_contractor, normalize_leave_type, get_working_days_count, get_leave_quota
+def get_leave_balances_text(db, employee, target_year: int | None = None) -> str:
+    from app.constants.leave_types import (
+        get_annual_leave_quotas_for_year,
+        get_leave_quota,
+        get_working_days_count,
+        is_intern_or_contractor,
+        normalize_leave_type,
+    )
     from app.models.leave import Leave
-    from datetime import date, timedelta
-    
+    from datetime import date
+
+    def _fmt(val: float) -> str:
+        return int(val) if isinstance(val, float) and val.is_integer() else f"{val:g}"
+
     is_contractor = is_intern_or_contractor(employee.employee_type)
-    current_year = date.today().year
-    current_month = date.today().month
-    
+    today = date.today()
+    current_year = target_year or today.year
+    current_month = today.month
+
     leaves = db.query(Leave).filter(
         Leave.employee_id == employee.id,
         Leave.status != "rejected"
@@ -410,7 +420,7 @@ def get_leave_balances_text(db, employee) -> str:
             continue
         if l.start_date.year != current_year:
             continue
-        
+
         # Promotion cutoff: leaves taken prior to full-time promotion were covered
         # by the monthly intern quota and must not consume the annual full-time quota.
         if not is_contractor and intern_until and l.start_date < intern_until:
@@ -418,42 +428,87 @@ def get_leave_balances_text(db, employee) -> str:
 
         days = calc_days(l)
         l_type = normalize_leave_type(l.leave_type)
-        
+
         if l_type == "casual_sick":
             used_cl += days
         elif l_type == "floater":
             used_floater += days
+            if l.start_date.month == current_month:
+                used_this_month += days
         else:
             used_paid += days
             if l.start_date.month == current_month:
                 used_this_month += days
 
     if is_contractor:
+        monthly_left = max(0, 1 - used_this_month)
         return (
-            f"• *Monthly Leave:* 1 / 1 this month ({used_this_month} used)\n"
-            # f"• *Casual/Sick Leave:* 0 / 0 days left ({used_cl} used in {current_year})\n"
-            f"• *Floater Leave:* 2 / 2 days left ({used_floater} used in {current_year})"
+            f"• *Monthly Paid Leave (Paid + Floater combined):* {_fmt(float(monthly_left))} / 1 left this month ({_fmt(float(used_this_month))} used)"
         )
-    else:
-        paid_quota = get_leave_quota(
-            "paid",
+
+    paid_quota = get_leave_quota(
+        "paid",
+        target_year=current_year,
+        employee_type=employee.employee_type,
+        converted_to_fulltime_at=getattr(employee, "converted_to_fulltime_at", None),
+        date_of_joining=getattr(employee, "date_of_joining", None),
+        created_at=getattr(employee, "created_at", None),
+    )
+
+    if current_year >= 2027:
+        from app.api.payroll import (
+            _classify_year_leaves,
+            _leaves_overlapping_year,
+            compute_carry_forward_paid_balance,
+        )
+
+        approved_hist = [
+            lv for lv in leaves
+            if getattr(lv, "start_date", None) and (getattr(lv, "status", "approved") or "approved").lower() == "approved"
+        ]
+        carry_forward_paid = compute_carry_forward_paid_balance(
+            historical_leaves=approved_hist,
             target_year=current_year,
             employee_type=employee.employee_type,
             converted_to_fulltime_at=getattr(employee, "converted_to_fulltime_at", None),
             date_of_joining=getattr(employee, "date_of_joining", None),
             created_at=getattr(employee, "created_at", None),
         )
-        paid_left = max(0, paid_quota - used_paid)
-        paid_left_str = int(paid_left) if isinstance(paid_left, float) and paid_left.is_integer() else f"{paid_left:g}"
-        used_paid_str = int(used_paid) if isinstance(used_paid, float) and used_paid.is_integer() else f"{used_paid:g}"
-        floater_left = max(0, 2 - used_floater)
-        floater_left_str = int(floater_left) if isinstance(floater_left, float) and floater_left.is_integer() else f"{floater_left:g}"
-        used_floater_str = int(used_floater) if isinstance(used_floater, float) and used_floater.is_integer() else f"{used_floater:g}"
-        return (
-            f"• *Paid Leave:* {paid_left_str} / {paid_quota} days left ({used_paid_str} used in {current_year})\n"
-            # f"• *Casual/Sick Leave:* {cl_left} / 6 days left ({used_cl} used in {current_year})\n"
-            f"• *Floater Leave:* {floater_left_str} / 2 days left ({used_floater_str} used in {current_year})"
+        curr_year_leaves = _leaves_overlapping_year(leaves, current_year)
+        as_of = date(current_year, 1, 1) if current_year > today.year else today
+        _, balances = _classify_year_leaves(
+            curr_year_leaves,
+            current_year,
+            intern=False,
+            intern_until=intern_until,
+            paid_quota_override=paid_quota,
+            carry_forward_paid=carry_forward_paid,
+            as_of_date=as_of,
         )
+        paid_b = balances["paid"]
+        sick_b = balances["casual_sick"]
+        floater_b = balances["floater"]
+        cf_note = ""
+        if paid_b.get("grace_2026_remaining", 0) > 0:
+            cf_note = f" (incl. {_fmt(paid_b['grace_2026_remaining'])} from 2026 grace up to 31 Mar 2027)"
+        elif paid_b.get("carry_forward", 0) > 0:
+            cf_note = f" (incl. {_fmt(paid_b['carry_forward'])} carried forward)"
+
+        return (
+            f"• *Paid Leave:* {_fmt(paid_b['remaining'])} / {_fmt(paid_b['quota'])} days left ({_fmt(paid_b['used'])} used in {current_year}){cf_note}\n"
+            f"• *Sick Leave:* {_fmt(sick_b['remaining'])} / {_fmt(sick_b['quota'])} days left ({_fmt(sick_b['used'])} used in {current_year})\n"
+            f"• *Floater Leave:* {_fmt(floater_b['remaining'])} / {_fmt(floater_b['quota'])} days left ({_fmt(floater_b['used'])} used in {current_year})"
+        )
+
+    year_quotas = get_annual_leave_quotas_for_year(current_year)
+    floater_quota = year_quotas.get("floater", 2)
+    paid_left = max(0, paid_quota - used_paid)
+    floater_left = max(0, floater_quota - used_floater)
+    return (
+        f"• *Paid Leave:* {_fmt(float(paid_left))} / {paid_quota} days left ({_fmt(float(used_paid))} used in {current_year})\n"
+        # TEMPORARILY PAUSED in 2026: Casual/Sick leave is enabled starting 01/01/2027
+        f"• *Floater Leave:* {_fmt(float(floater_left))} / {floater_quota} days left ({_fmt(float(used_floater))} used in {current_year})"
+    )
 
 def get_wfh_balances_text(db, employee) -> str:
     from app.models.wfh import WFHRequest

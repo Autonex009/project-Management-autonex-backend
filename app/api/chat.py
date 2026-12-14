@@ -116,11 +116,13 @@ def confirm_leave(
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid date format")
 
+    from app.constants.leave_types import SICK_LEAVE_2027_START
+
     norm_type = normalize_leave_type(body.leave_type)
-    if norm_type in ("casual_sick", "casual", "sick"):
+    if norm_type in ("casual_sick", "casual", "sick") and start < SICK_LEAVE_2027_START:
         raise HTTPException(
             status_code=400,
-            detail="Sick / Casual leave is temporarily paused. Please apply for Paid or Floater leave.",
+            detail="Sick / Casual leave is temporarily paused for 2026. Sick Leave is available starting 01/01/2027.",
         )
 
     leave = Leave(
