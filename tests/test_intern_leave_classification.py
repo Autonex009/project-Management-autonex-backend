@@ -14,7 +14,7 @@ from datetime import date
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from app.api.payroll import _classify_year_leaves
+from app.api.payroll import _classify_year_leaves, scope_intern_monthly_balances
 
 
 class _Leave:
@@ -114,4 +114,158 @@ def test_contractor_leave_classification():
     assert is_intern_or_contractor("Contractor") is True
     assert is_intern_or_contractor("Contract") is True
     assert is_intern_or_contractor("Full-time") is False
+
+
+def test_intern_paid_then_paid_then_floater_same_month():
+    # Exact scenario from screenshot: Dec 21 paid, Dec 22 paid, Dec 23 floater.
+    # Only the 1st day (Dec 21) is paid; Dec 22 and Dec 23 (floater) are unpaid.
+    leaves = [
+        _Leave(50, date(2026, 12, 21), date(2026, 12, 21), "paid"),
+        _Leave(51, date(2026, 12, 22), date(2026, 12, 22), "paid"),
+        _Leave(52, date(2026, 12, 23), date(2026, 12, 23), "floater"),
+    ]
+    cls, balances = _classify_year_leaves(leaves, 2026, intern=True)
+    scope_intern_monthly_balances(balances, cls, date(2026, 12, 1), date(2026, 12, 31))
+
+    assert _paid(cls, 50) == {date(2026, 12, 21)} and not _unpaid(cls, 50)
+    assert not _paid(cls, 51) and _unpaid(cls, 51) == {date(2026, 12, 22)}
+    assert not _paid(cls, 52) and _unpaid(cls, 52) == {date(2026, 12, 23)}
+
+    assert balances["paid"] == {"quota": 1, "used": 1.0, "remaining": 0.0, "period": "month"}
+    assert balances["floater"] == {"quota": 1, "used": 1.0, "remaining": 0.0, "period": "month"}
+
+
+def test_intern_floater_first_then_paid_same_month():
+    # 1 floater (paid) + 1 normal paid in the same month = 1 paid, 1 unpaid.
+    leaves = [
+        _Leave(60, date(2026, 3, 19), date(2026, 3, 19), "floater"),
+        _Leave(61, date(2026, 3, 20), date(2026, 3, 20), "paid"),
+    ]
+    cls, balances = _classify_year_leaves(leaves, 2026, intern=True)
+    scope_intern_monthly_balances(balances, cls, date(2026, 3, 1), date(2026, 3, 31))
+
+    assert _paid(cls, 60) == {date(2026, 3, 19)} and not _unpaid(cls, 60)
+    assert not _paid(cls, 61) and _unpaid(cls, 61) == {date(2026, 3, 20)}
+    assert balances["paid"]["remaining"] == 0.0
+    assert balances["floater"]["remaining"] == 0.0
+
+
+def test_intern_only_floater_is_paid_and_resets_monthly():
+    # An intern can take 1 floater as paid if no other paid leave was taken that month,
+    # and two floaters in the same month result in 1 paid + 1 unpaid.
+    leaves = [
+        _Leave(70, date(2026, 3, 19), date(2026, 3, 19), "floater"),
+        _Leave(71, date(2026, 3, 31), date(2026, 3, 31), "floater"),
+        _Leave(72, date(2026, 4, 3), date(2026, 4, 3), "floater"),
+    ]
+    cls, balances = _classify_year_leaves(leaves, 2026, intern=True)
+
+    assert _paid(cls, 70) == {date(2026, 3, 19)} and not _unpaid(cls, 70)
+    assert not _paid(cls, 71) and _unpaid(cls, 71) == {date(2026, 3, 31)}
+    assert _paid(cls, 72) == {date(2026, 4, 3)} and not _unpaid(cls, 72)
+
+    scope_intern_monthly_balances(balances, cls, date(2026, 5, 1), date(2026, 5, 31))
+    assert balances["paid"]["remaining"] == 1.0
+    assert balances["floater"]["remaining"] == 1.0
+
+
+def test_intern_half_day_paid_and_floater_same_month():
+    class _HalfLeave(_Leave):
+        def __init__(self, id, start, end, leave_type, is_half_day=False):
+            super().__init__(id, start, end, leave_type)
+            self.is_half_day = is_half_day
+
+    leaves = [
+        _HalfLeave(80, date(2026, 3, 10), date(2026, 3, 10), "paid", is_half_day=True),
+        _HalfLeave(81, date(2026, 3, 19), date(2026, 3, 19), "floater", is_half_day=False),
+    ]
+    cls, _ = _classify_year_leaves(leaves, 2026, intern=True)
+    assert cls[80]["paid_dates"] == {date(2026, 3, 10): 0.5}
+    assert cls[81]["paid_dates"] == {date(2026, 3, 19): 0.5}
+    assert cls[81]["unpaid_dates"] == {date(2026, 3, 19): 0.5}
+
+
+def test_employee_floater_and_paid_same_month_both_paid():
+    leaves = [
+        _Leave(90, date(2026, 12, 21), date(2026, 12, 21), "paid"),
+        _Leave(91, date(2026, 12, 23), date(2026, 12, 23), "floater"),
+    ]
+    cls, balances = _classify_year_leaves(leaves, 2026, intern=False)
+    assert _paid(cls, 90) == {date(2026, 12, 21)} and not _unpaid(cls, 90)
+    assert _paid(cls, 91) == {date(2026, 12, 23)} and not _unpaid(cls, 91)
+    assert balances["floater"]["quota"] == 2
+    assert balances["floater"]["remaining"] == 1.0
+
+
+def test_promoted_intern_pre_promotion_floater_does_not_consume_fulltime_floater_quota():
+    leaves = [
+        _Leave(100, date(2026, 3, 19), date(2026, 3, 19), "floater"),   # pre-promotion
+        _Leave(101, date(2026, 11, 11), date(2026, 11, 11), "floater"), # post-promotion
+        _Leave(102, date(2026, 12, 23), date(2026, 12, 23), "floater"), # post-promotion
+    ]
+    cls, balances = _classify_year_leaves(
+        leaves, 2026, intern=False, intern_until=date(2026, 6, 1)
+    )
+    assert _paid(cls, 100) and not _unpaid(cls, 100)
+    assert _paid(cls, 101) and not _unpaid(cls, 101)
+    assert _paid(cls, 102) and not _unpaid(cls, 102)
+    assert balances["floater"]["used"] == 2.0
+    assert balances["floater"]["remaining"] == 0.0
+
+
+def test_intern_floater_quota_and_flagging_and_slack_and_chat_balance():
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from app.db.database import Base
+    from app.models.employee import Employee
+    from app.models.leave import Leave
+    from app.constants.leave_types import get_leave_quota
+    from app.api.leaves import _check_intern_monthly_limit
+    from app.services.slack_service import get_leave_balances_text
+    from app.services.chat_tools import get_leave_balance
+
+    assert get_leave_quota("floater", employee_type="Intern") == 1
+    assert get_leave_quota("floater", employee_type="Full-time") == 2
+
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(bind=engine)
+    Session = sessionmaker(bind=engine)
+    db = Session()
+    try:
+        intern = Employee(name="Pallavi", email="pallavi@x.com", employee_type="Intern", status="active")
+        db.add(intern)
+        db.commit()
+        db.refresh(intern)
+
+        today = date.today()
+        # Use current year/month for chat_tools & slack_service checks
+        d1 = today.replace(day=1)
+        # Ensure d1 is a weekday for working day counting
+        while d1.weekday() >= 5:
+            d1 = d1.replace(day=d1.day + 1)
+
+        db.add(Leave(employee_id=intern.id, leave_type="paid", start_date=d1, end_date=d1, status="approved"))
+        db.commit()
+
+        # Applying for a floater in the same month must flag as exceeding the shared 1/mo limit
+        d2 = date(today.year, today.month, min(28, d1.day + 1))
+        while d2.weekday() >= 5:
+            d2 = date(today.year, today.month, d2.day + 1)
+        flagged, exceeds_by, _ = _check_intern_monthly_limit(db, intern.id, d2, d2, False)
+        assert flagged is True
+        assert exceeds_by == 1
+
+        # Slack balance text combines Paid + Floater
+        slack_txt = get_leave_balances_text(db, intern)
+        assert "0 / 1 left this month (1 used)" in slack_txt
+        assert "2 / 2" not in slack_txt
+
+        # Chat tool balance shows 0 remaining for both paid and floater
+        chat_bal = get_leave_balance(intern.id, db)
+        assert chat_bal["balance"]["paid"]["remaining"] == 0
+        assert chat_bal["balance"]["floater"]["remaining"] == 0
+        assert chat_bal["balance"]["floater"]["quota"] == 1
+    finally:
+        db.close()
+        Base.metadata.drop_all(bind=engine)
 

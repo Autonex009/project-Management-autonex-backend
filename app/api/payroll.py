@@ -43,8 +43,11 @@ from app.constants.leave_types import (
     is_non_working_day,
     normalize_leave_type,
     get_leave_quota,
+    get_annual_leave_quotas_for_year,
     ANNUAL_LEAVE_QUOTA,
     INTERN_MONTHLY_PAID_QUOTA,
+    MAX_CARRY_FORWARD_DAYS,
+    GRACE_PERIOD_2026_END,
     is_intern,
     is_intern_or_contractor,
     get_leave_type_label,
@@ -121,12 +124,101 @@ def _working_dates(start: date_type, end: date_type, year: int):
         d += timedelta(days=1)
 
 
+def _leaves_overlapping_year(leaves: list, target_year: int) -> list:
+    """Return leaves whose date range touches `target_year` (excluding NULL-date placeholders)."""
+    y_start = date_type(target_year, 1, 1)
+    y_end = date_type(target_year, 12, 31)
+    return [
+        lv for lv in leaves
+        if lv.start_date is not None and lv.end_date is not None
+        and lv.start_date <= y_end and lv.end_date >= y_start
+    ]
+
+
+def compute_carry_forward_paid_balance(
+    historical_leaves: list,
+    target_year: int,
+    employee_type: str | None = None,
+    converted_to_fulltime_at=None,
+    date_of_joining=None,
+    created_at=None,
+    prev_year_paid_quota_override: int | float | None = None,
+) -> float:
+    """
+    Compute eligible unused Annual Paid Leave carried into `target_year` from prior years.
+
+    Policy rules:
+      • For 2027: Returns the full eligible unused 2026 Annual Paid Leave balance
+        (usable during the Q1 grace period up to 31 March 2027; capped at 5 days
+        afterward inside `_classify_year_leaves`).
+      • For 2028+: Returns `min(unused_prev_year_paid, 5)` per Section 3.3.
+      • Interns/trainees/contractors (including employees still in intern status at the
+        end of `target_year - 1`) accrue monthly and have 0 carry-forward.
+    """
+    if target_year < 2027:
+        return 0.0
+
+    prev_year = target_year - 1
+    if is_intern_or_contractor(employee_type):
+        return 0.0
+
+    intern_until = None
+    if converted_to_fulltime_at is not None:
+        intern_until = (
+            converted_to_fulltime_at.date()
+            if hasattr(converted_to_fulltime_at, "date")
+            else converted_to_fulltime_at
+        )
+    # Still an intern for the entire prev_year -> no annual paid leave balance in prev_year
+    if intern_until is not None and intern_until > date_type(prev_year, 12, 31):
+        return 0.0
+
+    prev_carry = 0.0
+    if prev_year >= 2027:
+        prev_carry = compute_carry_forward_paid_balance(
+            historical_leaves=historical_leaves,
+            target_year=prev_year,
+            employee_type=employee_type,
+            converted_to_fulltime_at=converted_to_fulltime_at,
+            date_of_joining=date_of_joining,
+            created_at=created_at,
+        )
+
+    prev_paid_quota = (
+        prev_year_paid_quota_override
+        if prev_year_paid_quota_override is not None
+        else get_leave_quota(
+            "paid",
+            target_year=prev_year,
+            employee_type=employee_type,
+            converted_to_fulltime_at=converted_to_fulltime_at,
+            date_of_joining=date_of_joining,
+            created_at=created_at,
+        )
+    )
+    prev_leaves = _leaves_overlapping_year(historical_leaves, prev_year)
+    _, prev_balances = _classify_year_leaves(
+        prev_leaves,
+        prev_year,
+        intern=False,
+        intern_until=intern_until,
+        paid_quota_override=prev_paid_quota,
+        carry_forward_paid=prev_carry,
+    )
+    unused_prev = float(prev_balances.get("paid", {}).get("remaining", 0.0))
+    if target_year == 2027:
+        return max(0.0, unused_prev)
+    return min(max(0.0, unused_prev), float(MAX_CARRY_FORWARD_DAYS))
+
+
 def _classify_year_leaves(
     leaves: list,
     year: int,
     intern: bool = False,
     intern_until: date_type | None = None,
     paid_quota_override: int | float | None = None,
+    carry_forward_paid: float = 0.0,
+    as_of_date: date_type | None = None,
 ):
     """
     Apply the paid-leave entitlement to one employee's approved leaves for a calendar year.
@@ -135,29 +227,61 @@ def _classify_year_leaves(
     Days within quota are PAID (no salary impact); days beyond it are UNPAID (deducted).
     A single leave may straddle the boundary (part paid, part unpaid).
 
-    Entitlement differs by employee type:
-      • Employees: annual quota per leave type (ANNUAL_LEAVE_QUOTA), consumed over the year.
-      • Interns:   PAID leave accrues MONTHLY (INTERN_MONTHLY_PAID_QUOTA per calendar month,
-                   resetting each month); casual_sick / floater keep the same annual quotas.
+    Entitlement differs by employee type & year:
+      • Employees: year-aware annual quota per leave type (2026: 12/6/2; 2027+: 15/3/2),
+                   plus eligible carry-forward (for 2027: 2026 unused paid balance is
+                   usable during Jan 1 – Mar 31, 2027 grace period, then capped at 5 days).
+      • Interns:   PAID and FLOATER leaves share a single MONTHLY allowance
+                   (INTERN_MONTHLY_PAID_QUOTA = 1 working day per calendar month,
+                   resetting each month); casual_sick has 0 quota (always unpaid).
 
     `intern_until` preserves history across an intern→full-time promotion: when set,
-    PAID days BEFORE that date use the monthly intern rule and days ON/AFTER it use the
-    annual quota — so a promotion never retroactively reclassifies leave already taken.
+    PAID/FLOATER days BEFORE that date use the monthly intern rule and days ON/AFTER it
+    use the annual quota — so a promotion never retroactively reclassifies leave already taken.
 
     Returns:
       classification: {leave_id: {"paid_dates": dict, "unpaid_dates": dict, "type": str}}
-      balances:       {leave_type: {"quota": float, "used": float, "remaining": float, "period": str}}
-                      For interns the "paid" balance is monthly; preview_payroll scopes it to
-                      the month being run.
+      balances:       {leave_type: {"quota": float, "used": float, "remaining": float, "period": str, ...}}
+                      For interns the "paid" and "floater" balances are monthly;
+                      scope_intern_monthly_balances scopes them to the month being run.
     """
-    used: dict[str, float] = {}                       # annual usage (employees; intern non-paid)
-    used_paid_by_month: dict[tuple, float] = {}       # (year, month) -> intern paid days used
+    year_quotas = get_annual_leave_quotas_for_year(year)
+    base_paid_quota = float(
+        paid_quota_override
+        if paid_quota_override is not None
+        else year_quotas.get("paid", 12)
+    )
+
+    # 2026 -> 2027 one-time grace period (up to Mar 31, 2027) vs 2028+ standard carry-forward (cap 5)
+    has_2026_grace = (year == 2027 and not intern and carry_forward_paid > 0)
+    grace_initial = float(carry_forward_paid) if has_2026_grace else 0.0
+    grace_pool = grace_initial
+    grace_used = 0.0
+    carried_after_grace: float | None = None
+    lapsed_grace = 0.0
+
+    # For 2028+, up to MAX_CARRY_FORWARD_DAYS carries directly into the year's paid quota
+    direct_carry_forward = (
+        min(float(carry_forward_paid), float(MAX_CARRY_FORWARD_DAYS))
+        if (year >= 2028 and not intern and carry_forward_paid > 0)
+        else 0.0
+    )
+
+    def _settle_grace_if_needed(current_day: date_type) -> None:
+        nonlocal grace_pool, carried_after_grace, lapsed_grace
+        if has_2026_grace and carried_after_grace is None and current_day > GRACE_PERIOD_2026_END:
+            carried_after_grace = min(grace_pool, float(MAX_CARRY_FORWARD_DAYS))
+            lapsed_grace = max(0.0, grace_pool - carried_after_grace)
+            grace_pool = 0.0
+
+    used: dict[str, float] = {}                       # annual usage (employees; post-promotion)
+    used_paid_by_month: dict[tuple, float] = {}       # (year, month) -> intern paid+floater days used
     classification: dict[int, dict] = {}
 
     for leave in sorted(leaves, key=lambda lv: (lv.start_date or date_type.min, lv.id)):
         ltype = normalize_leave_type(leave.leave_type)
         paid_dates, unpaid_dates = {}, {}
-        
+
         # Bypass branch for sheet-synced placeholder leaves with NULL dates
         is_half = (
             getattr(leave, "is_half_day", False)
@@ -171,9 +295,11 @@ def _classify_year_leaves(
 
         weight = 0.5 if is_half else 1.0
         for wd in _working_dates(leave.start_date, leave.end_date, year):
-            use_monthly = ltype == "paid" and (intern or (intern_until is not None and wd < intern_until))
+            is_intern_for_date = intern or (intern_until is not None and wd < intern_until)
+            use_monthly = is_intern_for_date and ltype in ("paid", "floater")
             if use_monthly:
-                # Monthly entitlement that resets each calendar month.
+                # Monthly entitlement that resets each calendar month; paid and floater
+                # share the single 1-day/month paid allowance for interns.
                 key = (wd.year, wd.month)
                 used_paid_by_month[key] = used_paid_by_month.get(key, 0.0) + weight
                 excess = used_paid_by_month[key] - INTERN_MONTHLY_PAID_QUOTA
@@ -184,27 +310,56 @@ def _classify_year_leaves(
                     unpaid_dates[wd] = excess
                 else:
                     unpaid_dates[wd] = weight
-            else:
-                is_intern_for_date = intern or (intern_until is not None and wd < intern_until)
-                if is_intern_for_date and ltype == "casual_sick":
-                    unpaid_dates[wd] = weight
-                else:
-                    quota = get_leave_quota(ltype, custom_paid_quota=paid_quota_override)
-                    used[ltype] = used.get(ltype, 0.0) + weight
-                    excess = used[ltype] - quota
+            elif is_intern_for_date and ltype == "casual_sick":
+                unpaid_dates[wd] = weight
+            elif ltype == "paid" and has_2026_grace:
+                _settle_grace_if_needed(wd)
+                from_grace = 0.0
+                if wd <= GRACE_PERIOD_2026_END and grace_pool > 0:
+                    from_grace = min(weight, grace_pool)
+                    grace_pool -= from_grace
+                    grace_used += from_grace
+
+                rem_weight = weight - from_grace
+                if from_grace > 0:
+                    paid_dates[wd] = paid_dates.get(wd, 0.0) + from_grace
+
+                if rem_weight > 0:
+                    effective_quota = base_paid_quota + (carried_after_grace or 0.0)
+                    used["paid"] = used.get("paid", 0.0) + rem_weight
+                    excess = used["paid"] - effective_quota
                     if excess <= 0:
-                        paid_dates[wd] = weight
-                    elif excess < weight:
-                        paid_dates[wd] = weight - excess
+                        paid_dates[wd] = paid_dates.get(wd, 0.0) + rem_weight
+                    elif excess < rem_weight:
+                        paid_dates[wd] = paid_dates.get(wd, 0.0) + (rem_weight - excess)
                         unpaid_dates[wd] = excess
                     else:
-                        unpaid_dates[wd] = weight
+                        unpaid_dates[wd] = rem_weight
+            else:
+                if ltype == "paid":
+                    quota = base_paid_quota + direct_carry_forward
+                else:
+                    quota = get_leave_quota(ltype, target_year=year)
+                used[ltype] = used.get(ltype, 0.0) + weight
+                excess = used[ltype] - quota
+                if excess <= 0:
+                    paid_dates[wd] = weight
+                elif excess < weight:
+                    paid_dates[wd] = weight - excess
+                    unpaid_dates[wd] = excess
+                else:
+                    unpaid_dates[wd] = weight
         classification[leave.id] = {"paid_dates": paid_dates, "unpaid_dates": unpaid_dates, "type": ltype}
 
+    eval_date = as_of_date or date_type(year, 12, 31)
+    if has_2026_grace and eval_date > GRACE_PERIOD_2026_END:
+        _settle_grace_if_needed(eval_date)
+
     balances = {}
-    for ltype, quota in ANNUAL_LEAVE_QUOTA.items():
-        if intern and ltype == "paid":
-            # Monthly entitlement — month-scoped figures are filled in by preview_payroll.
+    for ltype, quota in year_quotas.items():
+        if intern and ltype in ("paid", "floater"):
+            # Monthly shared entitlement — month-scoped figures are filled in by
+            # scope_intern_monthly_balances().
             balances[ltype] = {
                 "quota": INTERN_MONTHLY_PAID_QUOTA,
                 "used": 0.0,
@@ -214,9 +369,62 @@ def _classify_year_leaves(
             continue
 
         if intern and ltype == "casual_sick":
-            quota = 0.0
-        elif ltype == "paid" and paid_quota_override is not None:
-            quota = float(paid_quota_override)
+            balances[ltype] = {
+                "quota": 0.0,
+                "used": used.get(ltype, 0.0),
+                "remaining": 0.0,
+                "period": "year",
+            }
+            continue
+
+        if ltype == "paid" and has_2026_grace:
+            if carried_after_grace is not None:
+                total_quota = base_paid_quota + grace_used + carried_after_grace
+                total_used = grace_used + used.get("paid", 0.0)
+                balances[ltype] = {
+                    "quota": total_quota,
+                    "used": total_used,
+                    "remaining": max(total_quota - total_used, 0.0),
+                    "period": "year",
+                    "base_quota": base_paid_quota,
+                    "carry_forward": carried_after_grace,
+                    "grace_2026_initial": grace_initial,
+                    "grace_2026_used": grace_used,
+                    "grace_2026_remaining": 0.0,
+                    "grace_2026_lapsed": lapsed_grace,
+                }
+            else:
+                # Still inside Q1 2027 grace period (on or before 31 March 2027)
+                total_quota = base_paid_quota + grace_initial
+                total_used = grace_used + used.get("paid", 0.0)
+                balances[ltype] = {
+                    "quota": total_quota,
+                    "used": total_used,
+                    "remaining": max(total_quota - total_used, 0.0),
+                    "period": "year",
+                    "base_quota": base_paid_quota,
+                    "carry_forward": min(grace_pool, float(MAX_CARRY_FORWARD_DAYS)),
+                    "grace_2026_initial": grace_initial,
+                    "grace_2026_used": grace_used,
+                    "grace_2026_remaining": grace_pool,
+                    "grace_2026_lapsed": 0.0,
+                }
+            continue
+
+        if ltype == "paid":
+            effective_quota = base_paid_quota + direct_carry_forward
+            used_days = used.get("paid", 0.0)
+            entry = {
+                "quota": effective_quota,
+                "used": used_days,
+                "remaining": max(effective_quota - used_days, 0.0),
+                "period": "year",
+            }
+            if direct_carry_forward > 0:
+                entry["base_quota"] = base_paid_quota
+                entry["carry_forward"] = direct_carry_forward
+            balances[ltype] = entry
+            continue
 
         used_days = used.get(ltype, 0.0)
         balances[ltype] = {
@@ -226,6 +434,32 @@ def _classify_year_leaves(
             "period": "year",
         }
     return classification, balances
+
+
+def scope_intern_monthly_balances(
+    balances: dict,
+    classification: dict,
+    month_start: date_type,
+    month_end: date_type,
+) -> None:
+    """Populate month-scoped paid & floater balances for interns from the shared monthly pool."""
+    paid_used_month = sum(
+        weight
+        for cls in classification.values()
+        if cls["type"] in ("paid", "floater")
+        for d, weight in cls["paid_dates"].items()
+        if month_start <= d <= month_end
+    )
+    monthly_balance = {
+        "quota": INTERN_MONTHLY_PAID_QUOTA,
+        "used": paid_used_month,
+        "remaining": max(INTERN_MONTHLY_PAID_QUOTA - paid_used_month, 0.0),
+        "period": "month",
+    }
+    if "paid" in balances:
+        balances["paid"] = dict(monthly_balance)
+    if "floater" in balances:
+        balances["floater"] = dict(monthly_balance)
 
 
 def _month_bounds(month: str):
@@ -449,19 +683,27 @@ def preview_payroll(
         if (s.status or "").strip().lower() != "inactive"
     ]
 
-    # Fetch the whole CALENDAR YEAR of approved leaves (including NULL dates placeholders)
-    # so the annual paid-leave entitlement can be applied chronologically.
-    year_leaves = db.query(Leave).filter(
+    # Fetch approved leaves for the calendar year (and from 2026 onward when
+    # year >= 2027 so carry-forward & the 2026 Q1 grace period are computed in
+    # one bulk query with zero N+1).
+    fetch_start = date_type(2026, 1, 1) if year >= 2027 else year_start
+    all_relevant_leaves = db.query(Leave).filter(
         Leave.status == "approved",
         (
-            ((Leave.start_date <= year_end) & (Leave.end_date >= year_start)) |
+            ((Leave.start_date <= year_end) & (Leave.end_date >= fetch_start)) |
             Leave.start_date.is_(None)
         )
     ).all()
 
     leaves_by_emp = {}
-    for leave in year_leaves:
-        leaves_by_emp.setdefault(leave.employee_id, []).append(leave)
+    hist_leaves_by_emp = {}
+    for leave in all_relevant_leaves:
+        if leave.start_date is not None and leave.end_date is not None:
+            hist_leaves_by_emp.setdefault(leave.employee_id, []).append(leave)
+            if leave.start_date <= year_end and leave.end_date >= year_start:
+                leaves_by_emp.setdefault(leave.employee_id, []).append(leave)
+        else:
+            leaves_by_emp.setdefault(leave.employee_id, []).append(leave)
 
     # Check if a finalized run exists for this month
     existing_run = db.query(PayrollRun).filter(PayrollRun.month == month).first()
@@ -572,6 +814,7 @@ def preview_payroll(
         emp_additional = saved_additional.get(emp.id, 0.0)
 
         emp_year_leaves = leaves_by_emp.get(emp.id, [])
+        emp_hist_leaves = hist_leaves_by_emp.get(emp.id, [])
         emp_is_intern = is_intern_or_contractor(emp.employee_type)
         # A promoted intern keeps the monthly rule for leave taken before the promotion.
         intern_until = emp.converted_to_fulltime_at.date() if emp.converted_to_fulltime_at else None
@@ -583,29 +826,31 @@ def preview_payroll(
             date_of_joining=getattr(emp, "date_of_joining", None),
             created_at=getattr(emp, "created_at", None),
         )
+        emp_carry_forward = (
+            compute_carry_forward_paid_balance(
+                historical_leaves=emp_hist_leaves,
+                target_year=year,
+                employee_type=emp.employee_type,
+                converted_to_fulltime_at=emp.converted_to_fulltime_at,
+                date_of_joining=getattr(emp, "date_of_joining", None),
+                created_at=getattr(emp, "created_at", None),
+            )
+            if year >= 2027 and not emp_is_intern
+            else 0.0
+        )
         classification, balances = _classify_year_leaves(
             emp_year_leaves,
             year,
             emp_is_intern,
             intern_until,
             paid_quota_override=emp_paid_quota,
+            carry_forward_paid=emp_carry_forward,
+            as_of_date=month_end,
         )
 
-        # Interns' paid leave is monthly — report the balance for THIS month.
-        if emp_is_intern and "paid" in balances:
-            paid_used_month = sum(
-                weight
-                for cls in classification.values()
-                if cls["type"] == "paid"
-                for d, weight in cls["paid_dates"].items()
-                if month_start <= d <= month_end
-            )
-            balances["paid"] = {
-                "quota": INTERN_MONTHLY_PAID_QUOTA,
-                "used": paid_used_month,
-                "remaining": max(INTERN_MONTHLY_PAID_QUOTA - paid_used_month, 0.0),
-                "period": "month",
-            }
+        # Interns' paid & floater leaves share a single monthly 1-day paid quota.
+        if emp_is_intern:
+            scope_intern_monthly_balances(balances, classification, month_start, month_end)
 
         # Build rows only for leaves that touch THIS month, scoping the auto
         # paid/unpaid day counts to the month being run.
@@ -667,7 +912,7 @@ def preview_payroll(
     return {
         "month": month,
         "working_days": working_days,
-        "annual_leave_quota": ANNUAL_LEAVE_QUOTA,
+        "annual_leave_quota": get_annual_leave_quotas_for_year(year),
         "run_status": existing_run.status if existing_run else None,
         "run_id": existing_run.id if existing_run else None,
         # Lock/unlock audit so the UI can say "finalized on X · reopened on Y".

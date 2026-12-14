@@ -1,7 +1,25 @@
 from pydantic import BaseModel, Field, validator, root_validator
 from datetime import date
 from typing import Optional
-from app.constants.leave_types import LEAVE_TYPE_CHOICES, normalize_leave_type
+from app.constants.leave_types import LEAVE_TYPE_CHOICES, SICK_LEAVE_2027_START, normalize_leave_type
+
+
+def _validate_reason_text(v: str) -> str:
+    if not v or not v.strip():
+        raise ValueError("Reason cannot be empty or just whitespace.")
+    return v.strip()
+
+
+def _validate_sick_leave_effective_date(leave_type: str, start_date: Optional[date]) -> str:
+    """Block casual_sick for 2026 dates (paused), allow starting 2027-01-01."""
+    normalized = normalize_leave_type(leave_type)
+    if normalized in ("casual_sick", "casual", "sick"):
+        if start_date is None or start_date < SICK_LEAVE_2027_START:
+            raise ValueError(
+                "Sick / Casual leave is temporarily paused for 2026. "
+                "Sick Leave (3 days/year) is available starting 01/01/2027."
+            )
+    return normalized
 
 class LeaveBase(BaseModel):
     employee_id: int = Field(..., gt=0)
@@ -60,19 +78,11 @@ class LeaveCreate(LeaveBase):
 
     @validator("reason")
     def validate_reason(cls, v):
-        if not v or not v.strip():
-            raise ValueError("Reason cannot be empty or just whitespace.")
-        return v.strip()
+        return _validate_reason_text(v)
 
     @validator("leave_type")
-    def block_paused_sick_leave(cls, v):
-        normalized = normalize_leave_type(v)
-        if normalized in ("casual_sick", "casual", "sick"):
-            raise ValueError(
-                "Sick / Casual leave is temporarily paused. "
-                "Employees can only apply for Paid or Floater leave (or half-day slots)."
-            )
-        return normalized
+    def block_paused_sick_leave(cls, v, values):
+        return _validate_sick_leave_effective_date(v, values.get("start_date"))
 
 
 class LeaveUpdate(LeaveBase):
@@ -80,19 +90,11 @@ class LeaveUpdate(LeaveBase):
 
     @validator("reason")
     def validate_reason(cls, v):
-        if not v or not v.strip():
-            raise ValueError("Reason cannot be empty or just whitespace.")
-        return v.strip()
+        return _validate_reason_text(v)
 
     @validator("leave_type")
-    def block_paused_sick_leave(cls, v):
-        normalized = normalize_leave_type(v)
-        if normalized in ("casual_sick", "casual", "sick"):
-            raise ValueError(
-                "Sick / Casual leave is temporarily paused. "
-                "Employees can only apply for Paid or Floater leave (or half-day slots)."
-            )
-        return normalized
+    def block_paused_sick_leave(cls, v, values):
+        return _validate_sick_leave_effective_date(v, values.get("start_date"))
 
 
 class Leave(LeaveBase):

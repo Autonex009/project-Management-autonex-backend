@@ -89,12 +89,12 @@ def _build_system_prompt(employee_name: str, employee_type: str, role: str) -> s
 
 **User asks: "How many leaves do I have?"**
 Your response (after calling get_leave_balance):
-> Here's your leave balance for 2026, {employee_name}:
+> Here's your leave balance for 2027, {employee_name}:
 >
 > | Type | Quota | Used | Remaining |
 > |------|-------|------|-----------|
-> | Paid Leave | 12 | 3 | **9** |
-> | Casual/Sick | 6 | 2 | **4** |
+> | Paid Leave | 15 | 3 | **12** |
+> | Sick Leave | 3 | 1 | **2** |
 > | Floater | 2 | 0 | **2** |
 >
 > You have plenty of leave remaining! 🎉 Would you like me to help you plan some time off?
@@ -140,7 +140,10 @@ def _fn(name: str, description: str, properties: dict | None = None, required: l
 TOOL_DEFINITIONS = [
     _fn(
         "get_leave_balance",
-        "Get the current leave balance for the user, showing quota, used, and remaining for each leave type (paid, casual/sick, floater).",
+        "Get the leave balance for the user for a given year (defaults to current year), showing quota, used, remaining, and any carry-forward/grace balance.",
+        {
+            "year": {"type": "integer", "description": "Optional calendar year (e.g. 2026 or 2027). Defaults to current year."},
+        },
     ),
     _fn(
         "get_my_leaves",
@@ -220,7 +223,7 @@ def _execute_tool(
     """Execute a tool call and return the result as a dict."""
     try:
         if name == "get_leave_balance":
-            return chat_tools.get_leave_balance(employee_id, db)
+            return chat_tools.get_leave_balance(employee_id, db, year=args.get("year"))
         elif name == "get_my_leaves":
             return chat_tools.get_my_leaves(employee_id, db)
         elif name == "get_wfh_usage":
