@@ -22,6 +22,7 @@ from app.services.auth_service import get_current_user, require_role
 from app.services.project_scope import can_act_on_project, has_full_access, get_authorized_project_ids
 from app.services.allocation_service import sync_employee_allocations_from_checkin
 from app.services.project_cache import invalidate_my_projects_cache, get_redis_client, InMemoryTTLCache
+from app.utils.excel_export import build_excel_bytes, export_db_guard, run_single_flight_export
 from app.schemas.checkin import (
     CheckInCreate,
     CheckOutUpdate,
@@ -364,12 +365,7 @@ def _apply_time_filter(query, time_filter: str, time_from: str = None, time_to: 
     return query
 
 
-def _build_paginated_checkins(db: Session, base_query, page: int, limit: int, kpis: dict, scoped_project_ids=None, sort_pending_priority: bool = False):
-    import time
-    t0 = time.time()
-    total = base_query.count()
-    t1 = time.time()
-
+def _order_checkin_results(db: Session, base_query, sort_pending_priority: bool = False):
     if sort_pending_priority:
         from sqlalchemy import case
         from app.models.leave import Leave
@@ -377,79 +373,50 @@ def _build_paginated_checkins(db: Session, base_query, page: int, limit: int, kp
         on_leave_subq = db.query(Leave.employee_id).filter(
             Leave.start_date <= today,
             Leave.end_date >= today,
-            Leave.status != "rejected"
+            Leave.status != "rejected",
         )
         is_on_leave_expr = case(
             (Employee.id.in_(on_leave_subq), 1),
-            else_=0
+            else_=0,
         )
-        results = base_query.order_by(is_on_leave_expr.asc(), Employee.name.asc()).offset((page - 1) * limit).limit(limit).all()
-    else:
-        results = base_query.order_by(Employee.name.asc()).offset((page - 1) * limit).limit(limit).all()
+        return base_query.order_by(is_on_leave_expr.asc(), Employee.name.asc())
+    return base_query.order_by(Employee.name.asc())
 
-    t2 = time.time()
-    
+
+def _hydrate_checkin_rows(db: Session, results: list, scoped_project_ids=None) -> list[TeamCheckInRow]:
     if not results:
-        return PaginatedTeamCheckIns(
-            total=total, page=page, limit=limit, items=[],
-            kpi_total=kpis.get("total", 0), 
-            kpi_checked_in=kpis.get("checked_in", 0), 
-            kpi_wfo=kpis.get("wfo", 0),
-            kpi_wfh=kpis.get("wfh", 0),
-            kpi_confirmed=kpis.get("confirmed", 0),
-            kpi_late=kpis.get("late", 0),
-            kpi_checked_out=kpis.get("checked_out", 0),
-            kpi_floor_7=kpis.get("floor_7", 0),
-            kpi_floor_9=kpis.get("floor_9", 0),
-            kpi_floor_15=kpis.get("floor_15", 0),
-            kpi_floor_17=kpis.get("floor_17", 0),
-            kpi_order_tiffin=kpis.get("order_tiffin", 0),
-            kpi_canteen=kpis.get("canteen", 0),
-            kpi_lunch_none=kpis.get("lunch_none", 0),
-            kpi_mood_great=kpis.get("mood_great", 0),
-            kpi_mood_okay=kpis.get("mood_okay", 0),
-            kpi_mood_low=kpis.get("mood_low", 0),
-            kpi_mood_stressed=kpis.get("mood_stressed", 0),
-            kpi_approved_leaves_count=kpis.get("approved_leaves_count", 0),
-            kpi_pending_leaves_count=kpis.get("pending_leaves_count", 0),
-            kpi_approved_leaves_names=kpis.get("approved_leaves_names", []),
-            kpi_pending_leaves_names=kpis.get("pending_leaves_names", []),
-        )
-        
+        return []
+
     emp_ids = [emp.id for emp, _ in results]
-    
     allocs = db.query(Allocation, Project.name).join(Project, Allocation.sub_project_id == Project.id).filter(
-        Allocation.employee_id.in_(emp_ids), 
-        Allocation.is_active == True
+        Allocation.employee_id.in_(emp_ids),
+        Allocation.is_active == True,
     ).all()
-    t3 = time.time()
-    
+
     proj_map = {}
     alloc_proj_ids = {}
     for a, p_name in allocs:
         proj_map.setdefault(a.employee_id, []).append(p_name)
         alloc_proj_ids.setdefault(a.employee_id, set()).add(a.sub_project_id)
-        
+
     all_proj = _get_cached_project_names(db)
-    
+
     from app.models.leave import Leave
     today = _get_ist_today()
     on_leave_ids_query = db.query(Leave.employee_id).filter(
         Leave.employee_id.in_(emp_ids),
         Leave.start_date <= today,
         Leave.end_date >= today,
-        Leave.status != "rejected"
+        Leave.status != "rejected",
     ).all()
     on_leave_set = {r[0] for r in on_leave_ids_query}
-    t4 = time.time()
-    
+
     items = []
     for emp, chk in results:
         alloc_pnames = proj_map.get(emp.id, [])
         emp_alloc_pids = alloc_proj_ids.get(emp.id, set())
-        
         is_officially_allocated = True
-        
+
         if chk and chk.project_ids:
             chk_pnames = [all_proj[pid] for pid in chk.project_ids if pid in all_proj]
             if "other" in chk.project_ids:
@@ -461,9 +428,9 @@ def _build_paginated_checkins(db: Session, base_query, page: int, limit: int, kp
                     is_officially_allocated = False
         else:
             chk_pnames = []
-            
+
         pnames = list(set(alloc_pnames + chk_pnames))
-        
+
         items.append(TeamCheckInRow(
             employee_id=emp.id,
             name=emp.name,
@@ -482,13 +449,19 @@ def _build_paginated_checkins(db: Session, base_query, page: int, limit: int, kp
             is_officially_allocated=is_officially_allocated,
             is_on_leave=emp.id in on_leave_set,
         ))
-    t5 = time.time()
-    print(f"PROFILE build: count={t1-t0:.3f}s results={t2-t1:.3f}s allocs={t3-t2:.3f}s all_proj={t4-t3:.3f}s loop={t5-t4:.3f}s")
-        
+    return items
+
+
+def _build_paginated_checkins(db: Session, base_query, page: int, limit: int, kpis: dict, scoped_project_ids=None, sort_pending_priority: bool = False):
+    total = base_query.count()
+    ordered_query = _order_checkin_results(db, base_query, sort_pending_priority=sort_pending_priority)
+    results = ordered_query.offset((page - 1) * limit).limit(limit).all()
+    items = _hydrate_checkin_rows(db, results, scoped_project_ids=scoped_project_ids)
+
     return PaginatedTeamCheckIns(
         total=total, page=page, limit=limit, items=items,
-        kpi_total=kpis.get("total", 0), 
-        kpi_checked_in=kpis.get("checked_in", 0), 
+        kpi_total=kpis.get("total", 0),
+        kpi_checked_in=kpis.get("checked_in", 0),
         kpi_wfo=kpis.get("wfo", 0),
         kpi_wfh=kpis.get("wfh", 0),
         kpi_confirmed=kpis.get("confirmed", 0),
@@ -1330,6 +1303,195 @@ def confirm_team_today(
     return ConfirmResult(confirmed=len(to_confirm))
 
 
+def _build_admin_checkins_query(
+    db: Session,
+    today,
+    search: str = "",
+    status: str = "",
+    work_mode: str = "",
+    office_floor: str = "",
+    project_id: str = "",
+    time_filter: str = "",
+    time_from: str = None,
+    time_to: str = None,
+    sentiment: str = "",
+    pm_confirmation: str = "",
+):
+    query = db.query(Employee, DailyCheckIn).outerjoin(
+        DailyCheckIn,
+        (Employee.id == DailyCheckIn.employee_id) & (DailyCheckIn.checkin_date == today),
+    ).filter(Employee.status == "active")
+
+    if search:
+        query = query.filter(Employee.name.ilike(f"%{search}%"))
+    sort_pending_priority = False
+    if status:
+        statuses = [s.strip() for s in status.split(",")]
+        conds = []
+        if "checked_in" in statuses:
+            conds.append(DailyCheckIn.id.isnot(None))
+        if "pending" in statuses:
+            conds.append(DailyCheckIn.id.is_(None))
+            sort_pending_priority = True
+        if conds:
+            from sqlalchemy import or_
+            query = query.filter(or_(*conds))
+    if pm_confirmation:
+        confirmations = [c.strip() for c in pm_confirmation.split(",") if c.strip()]
+        pm_conds = []
+        if "confirmed" in confirmations:
+            pm_conds.append(DailyCheckIn.pm_confirmed_at.isnot(None))
+        if "pending" in confirmations:
+            pm_conds.append((DailyCheckIn.id.isnot(None)) & (DailyCheckIn.pm_confirmed_at.is_(None)))
+        if pm_conds:
+            from sqlalchemy import or_
+            query = query.filter(or_(*pm_conds))
+    if work_mode:
+        modes = [m.strip() for m in work_mode.split(",")]
+        query = query.filter(DailyCheckIn.work_mode.in_(modes))
+    if office_floor:
+        floors = [f.strip() for f in office_floor.split(",")]
+        query = query.filter(DailyCheckIn.office_floor.in_(floors))
+    if sentiment:
+        sentiments = [s.strip() for s in sentiment.split(",")]
+        query = query.filter(DailyCheckIn.mood.in_(sentiments))
+
+    if project_id:
+        project_id_parts = [p.strip() for p in project_id.split(",") if p.strip()]
+        has_unassigned = "unassigned" in project_id_parts or "idle" in project_id_parts
+        pids = [int(p) for p in project_id_parts if p.isdigit()]
+
+        proj_emp_ids = set()
+        if pids:
+            allocs_proj = db.query(Allocation.employee_id).filter(
+                Allocation.sub_project_id.in_(pids),
+                Allocation.is_active == True,
+            ).all()
+            proj_emp_ids.update({a.employee_id for a in allocs_proj if a.employee_id})
+            from sqlalchemy import or_
+            chk_proj_conds = []
+            for pid in pids:
+                chk_proj_conds.append(DailyCheckIn.project_ids.contains([pid]))
+                chk_proj_conds.append(DailyCheckIn.project_ids.contains([str(pid)]))
+            chk_proj = db.query(DailyCheckIn.employee_id).filter(
+                DailyCheckIn.checkin_date == today,
+                or_(*chk_proj_conds),
+            ).all()
+            proj_emp_ids.update({c.employee_id for c in chk_proj})
+
+        if has_unassigned:
+            allocated_emp_ids = {a.employee_id for a in db.query(Allocation.employee_id).filter(Allocation.is_active == True).all() if a.employee_id}
+            all_active = {e.id for e in db.query(Employee.id).filter(Employee.status == "active").all()}
+            unassigned_ids = all_active.difference(allocated_emp_ids)
+            proj_emp_ids.update(unassigned_ids)
+
+        if proj_emp_ids or pids or has_unassigned:
+            query = query.filter(Employee.id.in_(list(proj_emp_ids) if proj_emp_ids else [-1]))
+
+    query = _apply_time_filter(query, time_filter, time_from, time_to, today)
+    return query, sort_pending_priority
+
+
+def _format_checkin_ist_time(dt) -> str:
+    if not dt:
+        return "—"
+    from datetime import timezone
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(IST).strftime("%I:%M %p").lstrip("0")
+
+
+@router.get("/admin/export")
+def export_admin_checkins_excel(
+    search: str = "",
+    status: str = "",
+    work_mode: str = "",
+    office_floor: str = "",
+    project_id: str = "",
+    time_filter: str = "",
+    time_from: str = None,
+    time_to: str = None,
+    sentiment: str = "",
+    pm_confirmation: str = "",
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_role("admin", "hr")),
+):
+    """Export filtered admin check-in roster to Excel (.xlsx) matching Today's Roster."""
+    today = _get_ist_today()
+    flight_key = (
+        "checkins_admin",
+        today.isoformat(),
+        search,
+        status,
+        work_mode,
+        office_floor,
+        project_id,
+        time_filter,
+        time_from,
+        time_to,
+        sentiment,
+        pm_confirmation,
+    )
+    headers = [
+        "Employee",
+        "Designation",
+        "Projects",
+        "Status",
+        "Mode",
+        "Sentiment",
+        "Floor",
+        "Checked in",
+        "Confirmed by PM",
+    ]
+    mood_labels = {"great": "Great", "okay": "Okay", "low": "Low", "stressed": "Stressed"}
+
+    def _produce():
+        with export_db_guard(db):
+            query, sort_pending_priority = _build_admin_checkins_query(
+                db=db,
+                today=today,
+                search=search,
+                status=status,
+                work_mode=work_mode,
+                office_floor=office_floor,
+                project_id=project_id,
+                time_filter=time_filter,
+                time_from=time_from,
+                time_to=time_to,
+                sentiment=sentiment,
+                pm_confirmation=pm_confirmation,
+            )
+            results = _order_checkin_results(db, query, sort_pending_priority=sort_pending_priority).all()
+            items = _hydrate_checkin_rows(db, results, scoped_project_ids=None)
+
+            excel_rows = []
+            for row in items:
+                if row.is_on_leave:
+                    status_label = "On Leave"
+                elif row.checked_in:
+                    status_label = "Checked in"
+                else:
+                    status_label = "Not yet"
+
+                mood_val = mood_labels.get((row.mood or "").lower(), row.mood or "—") if row.mood else "—"
+                excel_rows.append([
+                    row.name or "—",
+                    row.designation or "—",
+                    ", ".join(row.project_names) if row.project_names else "—",
+                    status_label,
+                    row.work_mode or "—",
+                    mood_val,
+                    row.office_floor or "—",
+                    _format_checkin_ist_time(row.checked_in_at),
+                    _format_checkin_ist_time(row.pm_confirmed_at),
+                ])
+
+        filename = f"checkins_{today.isoformat()}.xlsx"
+        return build_excel_bytes("Check-ins", headers, excel_rows), filename
+
+    return run_single_flight_export(flight_key, _produce)
+
+
 @router.get("/admin/paginated", response_model=PaginatedTeamCheckIns)
 def get_admin_checkins_paginated(
     page: int = 1,
@@ -1405,87 +1567,22 @@ def get_admin_checkins_paginated(
         "approved_leaves_names": [l["name"] for l in approved_leaves],
         "pending_leaves_names": [l["name"] for l in pending_leaves],
     }
-    
-    query = db.query(Employee, DailyCheckIn).outerjoin(
-        DailyCheckIn, 
-        (Employee.id == DailyCheckIn.employee_id) & (DailyCheckIn.checkin_date == today)
-    ).filter(Employee.status == "active")
-    
-    if search:
-        query = query.filter(Employee.name.ilike(f"%{search}%"))
-    sort_pending_priority = False
-    if status:
-        statuses = [s.strip() for s in status.split(",")]
-        conds = []
-        if "checked_in" in statuses:
-            conds.append(DailyCheckIn.id.isnot(None))
-        if "pending" in statuses:
-            conds.append(DailyCheckIn.id.is_(None))
-            sort_pending_priority = True
-        if conds:
-            from sqlalchemy import or_
-            query = query.filter(or_(*conds))
-    if pm_confirmation:
-        confirmations = [c.strip() for c in pm_confirmation.split(",") if c.strip()]
-        pm_conds = []
-        if "confirmed" in confirmations:
-            pm_conds.append(DailyCheckIn.pm_confirmed_at.isnot(None))
-        if "pending" in confirmations:
-            pm_conds.append((DailyCheckIn.id.isnot(None)) & (DailyCheckIn.pm_confirmed_at.is_(None)))
-        if pm_conds:
-            from sqlalchemy import or_
-            query = query.filter(or_(*pm_conds))
-    if work_mode:
-        modes = [m.strip() for m in work_mode.split(",")]
-        query = query.filter(DailyCheckIn.work_mode.in_(modes))
-    if office_floor:
-        floors = [f.strip() for f in office_floor.split(",")]
-        query = query.filter(DailyCheckIn.office_floor.in_(floors))
-    if sentiment:
-        sentiments = [s.strip() for s in sentiment.split(",")]
-        query = query.filter(DailyCheckIn.mood.in_(sentiments))
-        
-    if project_id:
-        project_id_parts = [p.strip() for p in project_id.split(",") if p.strip()]
-        has_unassigned = "unassigned" in project_id_parts or "idle" in project_id_parts
-        pids = [int(p) for p in project_id_parts if p.isdigit()]
-        
-        proj_emp_ids = set()
-        if pids:
-            allocs_proj = db.query(Allocation.employee_id).filter(
-                Allocation.sub_project_id.in_(pids), 
-                Allocation.is_active == True
-            ).all()
-            proj_emp_ids.update({a.employee_id for a in allocs_proj if a.employee_id})
-            from sqlalchemy import or_
-            chk_proj_conds = []
-            for pid in pids:
-                chk_proj_conds.append(DailyCheckIn.project_ids.contains([pid]))
-                chk_proj_conds.append(DailyCheckIn.project_ids.contains([str(pid)]))
-            chk_proj = db.query(DailyCheckIn.employee_id).filter(
-                DailyCheckIn.checkin_date == today,
-                or_(*chk_proj_conds)
-            ).all()
-            proj_emp_ids.update({c.employee_id for c in chk_proj})
 
-        if has_unassigned:
-            allocated_emp_ids = {a.employee_id for a in db.query(Allocation.employee_id).filter(Allocation.is_active == True).all() if a.employee_id}
-            all_active = {e.id for e in db.query(Employee.id).filter(Employee.status == "active").all()}
-            unassigned_ids = all_active.difference(allocated_emp_ids)
-            proj_emp_ids.update(unassigned_ids)
+    query, sort_pending_priority = _build_admin_checkins_query(
+        db=db,
+        today=today,
+        search=search,
+        status=status,
+        work_mode=work_mode,
+        office_floor=office_floor,
+        project_id=project_id,
+        time_filter=time_filter,
+        time_from=time_from,
+        time_to=time_to,
+        sentiment=sentiment,
+        pm_confirmation=pm_confirmation,
+    )
 
-        if proj_emp_ids or pids or has_unassigned:
-            query = query.filter(Employee.id.in_(list(proj_emp_ids) if proj_emp_ids else [-1]))
-        
-    # if time_filter == "late":
-    #     from datetime import time as dtime
-    #     from datetime import timezone
-    #     late_threshold_ist = datetime.combine(today, dtime(10, 0), tzinfo=IST)
-    #     late_threshold_utc = late_threshold_ist.astimezone(timezone.utc)
-    #     query = query.filter(DailyCheckIn.checked_in_at > late_threshold_utc)
-
-    query = _apply_time_filter(query, time_filter, time_from, time_to, today)
-        
     return _build_paginated_checkins(db, query, page, limit, kpis, scoped_project_ids=None, sort_pending_priority=sort_pending_priority)
 
 from app.schemas.checkin import MatrixResponse, MatrixRow

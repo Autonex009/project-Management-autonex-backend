@@ -16,6 +16,7 @@ from app.models.perf_eval import PerfEvaluation, PerfProjectParams
 from app.models.daily_checkin import DailyCheckIn
 from app.models.guideline import Guideline
 from app.services.project_cache import my_projects_cache
+from app.utils.excel_export import build_excel_bytes, export_db_guard, run_single_flight_export
 from app.schemas.project import (
     ProjectCreate,
     ProjectUpdate,
@@ -1283,6 +1284,147 @@ def _get_filtered_enriched_projects(
         filtered = [p for p in filtered if caps.get(p.id, "").lower() == recommendation.lower()]
 
     return filtered
+
+
+_EXPORT_PROJECT_STATUS = {
+    "active": "In Progress",
+    "in-progress": "In Progress",
+    "in progress": "In Progress",
+    "poc": "POC",
+    "completed": "Completed",
+    "on-hold": "On Hold",
+    "on_hold": "On Hold",
+    "cancelled": "Cancelled",
+}
+
+_EXPORT_SENTIMENT = {
+    "GOOD": "Good",
+    "AVG": "Avg",
+    "Poor": "Poor",
+}
+
+
+def _format_project_date(val) -> str:
+    if not val:
+        return "—"
+    try:
+        d = date.fromisoformat(str(val)[:10])
+        return f"{d.strftime('%b')} {d.day}, {d.year}"
+    except Exception:
+        return str(val)
+
+
+@router.get("/export")
+def export_projects_excel(
+    search: str | None = None,
+    project_view: str | None = None,
+    status: str | None = None,
+    priority: str | None = None,
+    organization: str | None = None,
+    autonex_only: bool = False,
+    pm_id: str | None = None,
+    team_lead_id: str | None = None,
+    recommendation: str | None = None,
+    main_project_id: int | None = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Export filtered projects to Excel (.xlsx) matching the Projects cards."""
+    scope_key = "full" if project_scope.has_full_access(current_user) else f"user:{current_user.id}"
+    flight_key = (
+        "projects",
+        scope_key,
+        search,
+        project_view,
+        status,
+        priority,
+        organization,
+        autonex_only,
+        pm_id,
+        team_lead_id,
+        recommendation,
+        main_project_id,
+    )
+
+    headers = [
+        "Project Name",
+        "Organization",
+        "Priority",
+        "Status",
+        "Sentiment",
+        "Project Manager",
+        "Team Lead",
+        "Type",
+        "Vendor",
+        "Required Team",
+        "Current Team",
+        "Annotators",
+        "Reviewers",
+        "Start Date",
+        "End Date",
+    ]
+
+    def _produce():
+        with export_db_guard(db):
+            filtered = _get_filtered_enriched_projects(
+                db, current_user, search, project_view, status, priority,
+                organization, autonex_only, pm_id, team_lead_id, recommendation, main_project_id,
+            )
+            enriched = enrich_projects_bulk(db, filtered)
+
+            # Resolve PMs from assigned_employee_ids even when the PM has no Allocation row.
+            all_pm_ids = {
+                int(pid)
+                for p in enriched
+                for pid in (p.get("pm_ids") or [])
+                if str(pid).isdigit()
+            }
+            pm_name_by_id = {}
+            if all_pm_ids:
+                pm_rows = db.query(Employee.id, Employee.name).filter(Employee.id.in_(all_pm_ids)).all()
+                pm_name_by_id = {r[0]: r[1] for r in pm_rows if r[1]}
+
+        excel_rows = []
+        for p in enriched:
+            raw_status = (p.get("project_status") or "active").lower().strip()
+            status_label = _EXPORT_PROJECT_STATUS.get(raw_status, p.get("project_status") or "—")
+            sentiment_label = _EXPORT_SENTIMENT.get(p.get("sentiment"), "—")
+            pm_names = [
+                pm_name_by_id.get(int(pid))
+                for pid in (p.get("pm_ids") or [])
+                if str(pid).isdigit() and pm_name_by_id.get(int(pid))
+            ]
+            if not pm_names:
+                pm_names = [n for n in (p.get("pm_names") or []) if n and n != "Unknown"]
+            tl_names = [n for n in (p.get("team_lead_names") or []) if n and n != "Unknown"]
+            ptypes = p.get("project_types") or {}
+            type_text = ", ".join(str(v) for v in ptypes.values()) if isinstance(ptypes, dict) and ptypes else (p.get("project_type") or "—")
+            vendors = ", ".join(p.get("workforce_vendors") or []) or "—"
+            req_team = int(p.get("required_manpower") or 0)
+            cur_team = int(p.get("allocated_employees") or 0) + int(p.get("temp_count") or 0)
+
+            excel_rows.append([
+                p.get("name") or "—",
+                p.get("client") or "—",
+                p.get("priority") or "—",
+                status_label,
+                sentiment_label,
+                ", ".join(pm_names) if pm_names else "—",
+                ", ".join(tl_names) if tl_names else "—",
+                type_text,
+                vendors,
+                req_team,
+                cur_team,
+                int(p.get("autonex_annotators") or 0),
+                int(p.get("autonex_reviewers") or 0),
+                _format_project_date(p.get("start_date")),
+                _format_project_date(p.get("end_date")),
+            ])
+
+        filename = f"projects_{project_view}.xlsx" if project_view else "projects.xlsx"
+        return build_excel_bytes("Projects", headers, excel_rows), filename
+
+    return run_single_flight_export(flight_key, _produce)
 
 
 @router.get("/paginated", response_model=dict)

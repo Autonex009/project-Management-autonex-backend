@@ -41,6 +41,7 @@ from app.models.notification import Notification
 from app.models.project import DailySheet
 from app.models.sub_project import SubProject
 from app.models.parent_project import MainProject
+from app.utils.excel_export import build_excel_bytes, export_db_guard, run_single_flight_export
 
 router = APIRouter(prefix="/api/perf-evals", tags=["Performance Evaluations"], dependencies=[Depends(get_current_user)])
 
@@ -304,8 +305,9 @@ class PerfEvalResponse(BaseModel):
         from_attributes = True
 
 
-@router.get("", response_model=dict)
-def list_evals(
+def _build_perf_evals_query(
+    db: Session,
+    current_user: User,
     project_id: Optional[str] = None,
     employee_id: Optional[int] = None,
     period: Optional[str] = None,
@@ -313,33 +315,9 @@ def list_evals(
     search: Optional[str] = None,
     role_filter: Optional[str] = None,
     pm_id: Optional[str] = None,
-    type: Optional[str] = None,  # 'employee' (exclude pm self evals), 'pm' (only pm self evals), 'bonus'
-    page: int = Query(1, ge=1),
-    limit: int = Query(25, ge=1, le=500),
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    type: Optional[str] = None,
 ):
-    page_num = page if isinstance(page, int) else int(getattr(page, "default", 1))
-    limit_num = limit if isinstance(limit, int) else int(getattr(limit, "default", 25))
-
-    # ── 1. Dual-Tier Cache Check (L1 RAM -> L2 Redis) ───────────────────
-    cache_key = None
-    if period:
-        cache_filters = {
-            "project_id": project_id,
-            "employee_id": employee_id,
-            "status": status,
-            "search": search,
-            "role_filter": role_filter,
-            "pm_id": pm_id,
-            "type": type,
-        }
-        cache_key = perf_cache.make_key(period, current_user.id, cache_filters, page_num, limit_num)
-        cached_result, hit_type = perf_cache.get(cache_key)
-        if cached_result is not None:
-            return cached_result
-
-    # ── 2. User Access & Permission Verification ────────────────────────
+    """Build role-scoped and filtered PerfEvaluation query; returns (query, is_empty)."""
     if not has_team_read(current_user):
         if employee_id is None:
             employee_id = current_user.employee_id
@@ -356,9 +334,6 @@ def list_evals(
                 if not emp or emp.email != current_user.email:
                     raise HTTPException(status_code=403, detail="Access denied")
 
-    # ── 3. Strict Column Projections (skilss.md Law 2) ──────────────────
-    # Select only the 15 required evaluation fields plus joined Employee and DailySheet names.
-    # Strips out 67 unused columns (PII, encrypted salaries, raw blobs) and eliminates frontend N+1 calls.
     q = db.query(
         PerfEvaluation.id,
         PerfEvaluation.project_id,
@@ -384,8 +359,6 @@ def list_evals(
         DailySheet, DailySheet.id == PerfEvaluation.project_id
     )
 
-    # ── 4. Push Hierarchy Read-Privacy Directly into SQL ────────────────
-    # Replaces the catastrophic in-memory N+1 loop with a single index-accelerated WHERE clause.
     if current_user.role in ("pm", "team_lead") and not project_scope.has_full_access(current_user):
         manageable_ids = project_scope.get_manageable_employee_ids(db, current_user)
         privacy_conds = [PerfEvaluation.reviewed_by == current_user.id]
@@ -395,7 +368,6 @@ def list_evals(
             privacy_conds.append(PerfEvaluation.employee_id.in_(manageable_ids))
         q = q.filter(or_(*privacy_conds))
 
-    # ── 5. Standard Filters ─────────────────────────────────────────────
     if project_id and str(project_id) != "all":
         p_ids = [int(p.strip()) for p in str(project_id).split(",") if p.strip().isdigit()]
         if len(p_ids) == 1:
@@ -413,10 +385,7 @@ def list_evals(
                 pm_sub_projects = _get_pm_sub_projects(daily_sheets, main_projects, pid, allocations)
                 all_pm_sub_project_ids.update([sp.id for sp in pm_sub_projects])
             if not all_pm_sub_project_ids:
-                empty_res = {"items": [], "total": 0, "page": page_num, "limit": limit_num}
-                if cache_key:
-                    perf_cache.set(cache_key, empty_res, is_immutable=True)
-                return empty_res
+                return q, True
             q = q.filter(PerfEvaluation.project_id.in_(list(all_pm_sub_project_ids)))
 
     if employee_id:
@@ -463,6 +432,207 @@ def list_evals(
                 role_conds.append(Employee.employee_type.ilike("contract%"))
         if role_conds:
             q = q.filter(or_(*role_conds))
+
+    return q, False
+
+
+def _resolve_project_managers_map(db: Session, project_ids: set[int]) -> dict[int, list[str]]:
+    """Resolve display manager names per project_id (PMs first, falling back to Team Leads)."""
+    pids = {pid for pid in project_ids if pid and pid > 0}
+    if not pids:
+        return {}
+
+    sheets = db.query(DailySheet.id, DailySheet.assigned_employee_ids).filter(DailySheet.id.in_(pids)).all()
+    alloc_rows = (
+        db.query(Allocation.sub_project_id, Allocation.employee_id, Allocation.role_tags)
+        .filter(Allocation.sub_project_id.in_(pids), Allocation.is_active == True)
+        .all()
+    )
+
+    candidate_ids = set()
+    for s in sheets:
+        for raw in (s.assigned_employee_ids or []):
+            try:
+                candidate_ids.add(int(raw))
+            except (TypeError, ValueError):
+                pass
+    for _, eid, _ in alloc_rows:
+        if eid:
+            candidate_ids.add(eid)
+
+    emp_map = {}
+    if candidate_ids:
+        for e in db.query(Employee.id, Employee.name, Employee.designation).filter(Employee.id.in_(candidate_ids)).all():
+            emp_map[e.id] = (e.name, (e.designation or "").strip().lower())
+
+    lead_terms = {"team lead", "lead", "tl", "team_lead"}
+    alloc_leads_by_proj: dict[int, list[str]] = {}
+    for sub_id, eid, role_tags in alloc_rows:
+        if not eid or eid not in emp_map:
+            continue
+        name, desig = emp_map[eid]
+        has_tl_tag = any((t or "").strip().lower() in lead_terms for t in (role_tags or []))
+        if has_tl_tag or desig in lead_terms:
+            lst = alloc_leads_by_proj.setdefault(sub_id, [])
+            if name not in lst:
+                lst.append(name)
+
+    res: dict[int, list[str]] = {}
+    for s in sheets:
+        pm_names = []
+        for raw in (s.assigned_employee_ids or []):
+            try:
+                eid = int(raw)
+            except (TypeError, ValueError):
+                continue
+            if eid in emp_map:
+                name = emp_map[eid][0]
+                if name not in pm_names:
+                    pm_names.append(name)
+        res[s.id] = pm_names if pm_names else alloc_leads_by_proj.get(s.id, [])
+    return res
+
+
+@router.get("/export")
+def export_perf_evals_excel(
+    project_id: Optional[str] = None,
+    employee_id: Optional[int] = None,
+    period: Optional[str] = None,
+    status: Optional[str] = None,
+    search: Optional[str] = None,
+    role_filter: Optional[str] = None,
+    pm_id: Optional[str] = None,
+    type: Optional[str] = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Export filtered performance evaluations to Excel (.xlsx) matching the Performance table."""
+    scope_key = "full" if project_scope.has_full_access(current_user) else f"user:{current_user.id}"
+    flight_key = (
+        "perf_evals",
+        scope_key,
+        project_id,
+        employee_id,
+        period,
+        status,
+        search,
+        role_filter,
+        pm_id,
+        type,
+    )
+    status_labels = {"submitted": "Pending Review", "reviewed": "Reviewed"}
+    headers = [
+        "Employee",
+        "Project",
+        "Period",
+        "Program Manager",
+        "Submitted",
+        "Status",
+        "Bonus Suggested",
+        "Rating",
+        "Comment",
+    ]
+
+    def _produce():
+        with export_db_guard(db):
+            q, is_empty = _build_perf_evals_query(
+                db=db,
+                current_user=current_user,
+                project_id=project_id,
+                employee_id=employee_id,
+                period=period,
+                status=status,
+                search=search,
+                role_filter=role_filter,
+                pm_id=pm_id,
+                type=type,
+            )
+            rows = [] if is_empty else q.order_by(PerfEvaluation.period.desc(), PerfEvaluation.created_at.desc()).all()
+            proj_mgrs = _resolve_project_managers_map(db, {r.project_id for r in rows})
+
+            excel_rows = []
+            for r in rows:
+                proj_name = "Overall (PM)" if r.project_id == 0 else (r.project_name or f"Project #{r.project_id}")
+                mgrs = proj_mgrs.get(r.project_id, [])
+                submitted_str = f"{r.created_at.strftime('%b')} {r.created_at.day}, {r.created_at.year}" if r.created_at else "—"
+                rating_val = r.overall_rating if r.overall_rating is not None else r.employee_overall_rating
+                comment_text = r.bonus_note if (type == "bonus" and r.bonus_note) else (r.overall_comment or r.bonus_note or "—")
+                excel_rows.append([
+                    r.employee_name or f"Employee #{r.employee_id}",
+                    proj_name,
+                    _period_label(r.period),
+                    ", ".join(mgrs) if mgrs else "—",
+                    submitted_str,
+                    status_labels.get((r.status or "").lower(), r.status or "—"),
+                    "Yes" if r.bonus_suggested else "No",
+                    round(float(rating_val), 2) if rating_val is not None else "—",
+                    comment_text,
+                ])
+
+        parts = ["performance"]
+        if period:
+            parts.append(period)
+        if type and type != "employee":
+            parts.append(type)
+        filename = "_".join(parts) + ".xlsx"
+        return build_excel_bytes("Performance", headers, excel_rows), filename
+
+    return run_single_flight_export(flight_key, _produce)
+
+
+@router.get("", response_model=dict)
+def list_evals(
+    project_id: Optional[str] = None,
+    employee_id: Optional[int] = None,
+    period: Optional[str] = None,
+    status: Optional[str] = None,
+    search: Optional[str] = None,
+    role_filter: Optional[str] = None,
+    pm_id: Optional[str] = None,
+    type: Optional[str] = None,  # 'employee' (exclude pm self evals), 'pm' (only pm self evals), 'bonus'
+    page: int = Query(1, ge=1),
+    limit: int = Query(25, ge=1, le=500),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user)
+):
+    page_num = page if isinstance(page, int) else int(getattr(page, "default", 1))
+    limit_num = limit if isinstance(limit, int) else int(getattr(limit, "default", 25))
+
+    # ── 1. Dual-Tier Cache Check (L1 RAM -> L2 Redis) ───────────────────
+    cache_key = None
+    if period:
+        cache_filters = {
+            "project_id": project_id,
+            "employee_id": employee_id,
+            "status": status,
+            "search": search,
+            "role_filter": role_filter,
+            "pm_id": pm_id,
+            "type": type,
+        }
+        cache_key = perf_cache.make_key(period, current_user.id, cache_filters, page_num, limit_num)
+        cached_result, hit_type = perf_cache.get(cache_key)
+        if cached_result is not None:
+            return cached_result
+
+    # ── 2-5. Scope & Filter Query Builder ───────────────────────────────
+    q, is_empty = _build_perf_evals_query(
+        db=db,
+        current_user=current_user,
+        project_id=project_id,
+        employee_id=employee_id,
+        period=period,
+        status=status,
+        search=search,
+        role_filter=role_filter,
+        pm_id=pm_id,
+        type=type,
+    )
+    if is_empty:
+        empty_res = {"items": [], "total": 0, "page": page_num, "limit": limit_num}
+        if cache_key:
+            perf_cache.set(cache_key, empty_res, is_immutable=True)
+        return empty_res
 
     # ── 6. High-Performance Pagination & Fetch ──────────────────────────
     offset = (page_num - 1) * limit_num
