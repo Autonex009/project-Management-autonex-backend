@@ -111,8 +111,12 @@ def get_employee_leave_balances(
     Server-side classified: respects internship conversion cutoff date automatically.
     Fast query (<5ms) with zero connection leaks.
     """
-    from app.api.payroll import _classify_year_leaves
-    from app.constants.leave_types import INTERN_MONTHLY_PAID_QUOTA
+    from app.api.payroll import (
+        _classify_year_leaves,
+        _leaves_overlapping_year,
+        compute_carry_forward_paid_balance,
+        scope_intern_monthly_balances,
+    )
 
     target_emp_id = employee_id
     if target_emp_id is None:
@@ -144,17 +148,19 @@ def get_employee_leave_balances(
 
     year_start = date_type(target_year, 1, 1)
     year_end = date_type(target_year, 12, 31)
+    fetch_start = date_type(2026, 1, 1) if target_year >= 2027 else year_start
 
-    leaves = (
+    all_leaves = (
         db.query(Leave)
         .filter(
             Leave.employee_id == target_emp_id,
             Leave.status == "approved",
             Leave.start_date <= year_end,
-            Leave.end_date >= year_start,
+            Leave.end_date >= fetch_start,
         )
         .all()
     )
+    leaves = _leaves_overlapping_year(all_leaves, target_year) if target_year >= 2027 else all_leaves
 
     emp_is_intern = is_intern_or_contractor(emp.employee_type)
     intern_until = emp.converted_to_fulltime_at.date() if emp.converted_to_fulltime_at else None
@@ -168,34 +174,46 @@ def get_employee_leave_balances(
         created_at=emp.created_at,
     )
 
+    carry_forward_paid = (
+        compute_carry_forward_paid_balance(
+            historical_leaves=all_leaves,
+            target_year=target_year,
+            employee_type=emp.employee_type,
+            converted_to_fulltime_at=emp.converted_to_fulltime_at,
+            date_of_joining=emp.date_of_joining,
+            created_at=emp.created_at,
+        )
+        if target_year >= 2027 and not emp_is_intern
+        else 0.0
+    )
+
+    month_start = date_type(target_year, target_month, 1)
+    if target_month == 12:
+        month_end = date_type(target_year, 12, 31)
+    else:
+        month_end = date_type(target_year, target_month + 1, 1) - timedelta(days=1)
+
+    if month is not None:
+        as_of_date = month_end
+    elif target_year > now_date.year:
+        as_of_date = date_type(target_year, 1, 1)
+    elif target_year == now_date.year:
+        as_of_date = now_date
+    else:
+        as_of_date = year_end
+
     classification, balances = _classify_year_leaves(
         leaves,
         target_year,
         emp_is_intern,
         intern_until,
         paid_quota_override=emp_paid_quota,
+        carry_forward_paid=carry_forward_paid,
+        as_of_date=as_of_date,
     )
 
-    if emp_is_intern and "paid" in balances:
-        month_start = date_type(target_year, target_month, 1)
-        if target_month == 12:
-            month_end = date_type(target_year, 12, 31)
-        else:
-            month_end = date_type(target_year, target_month + 1, 1) - timedelta(days=1)
-
-        paid_used_month = sum(
-            weight
-            for cls in classification.values()
-            if cls["type"] == "paid"
-            for d, weight in cls["paid_dates"].items()
-            if month_start <= d <= month_end
-        )
-        balances["paid"] = {
-            "quota": INTERN_MONTHLY_PAID_QUOTA,
-            "used": paid_used_month,
-            "remaining": max(INTERN_MONTHLY_PAID_QUOTA - paid_used_month, 0.0),
-            "period": "month",
-        }
+    if emp_is_intern:
+        scope_intern_monthly_balances(balances, classification, month_start, month_end)
 
     return balances
 
@@ -921,6 +939,36 @@ def get_leaves_kpi(
         "wfh_approved_this_month": wfh_approved_this_month,
     }
 
+
+@router.get("/holidays")
+def get_holidays_and_policy(
+    year: Optional[int] = Query(default=None, description="Calendar year (defaults to current IST year)"),
+):
+    """Return configured fixed holidays, approved floater dates, and annual quotas for `year`."""
+    from app.constants.leave_types import (
+        get_annual_leave_quotas_for_year,
+        get_fixed_holiday_name,
+        get_floater_date_name,
+        MAX_CARRY_FORWARD_DAYS,
+        GRACE_PERIOD_2026_END,
+        INTERN_MONTHLY_PAID_QUOTA,
+    )
+
+    target_year = year or today_ist().year
+    fixed = sorted(get_fixed_holidays_for_year(target_year))
+    floaters = sorted(get_floater_dates_for_year(target_year))
+
+    return {
+        "year": target_year,
+        "annual_quotas": get_annual_leave_quotas_for_year(target_year),
+        "intern_monthly_paid_quota": INTERN_MONTHLY_PAID_QUOTA,
+        "max_carry_forward_days": MAX_CARRY_FORWARD_DAYS,
+        "grace_period_2026_end": GRACE_PERIOD_2026_END.isoformat() if target_year == 2027 else None,
+        "fixed_holidays": [{"date": d.isoformat(), "name": get_fixed_holiday_name(d)} for d in fixed],
+        "floater_dates": [{"date": d.isoformat(), "name": get_floater_date_name(d)} for d in floaters],
+    }
+
+
 @router.get("/{leave_id}", response_model=LeaveSchema)
 def get_leave(
     leave_id: int,
@@ -1197,44 +1245,14 @@ def create_leave(
     # Monthly paid leave limit: max 2 paid leaves per calendar month
     flagged = False
     exceeds_by = 0.0
-    if normalize_leave_type(payload.leave_type) == "paid":
-        def calc_days(s, e, half=False):
-            if not s or not e: return 0
-            if half: return 0.5
-            d = 0
-            c = s
-            while c <= e:
-                if c.weekday() < 5:
-                    d += 1
-                c += timedelta(days=1)
-            return d
-
-        month_start = payload.start_date.replace(day=1)
-        end_mo = payload.start_date.month + 1 if payload.start_date.month < 12 else 1
-        end_yr = payload.start_date.year if payload.start_date.month < 12 else payload.start_date.year + 1
-        month_end = date_type(end_yr, end_mo, 1)
-        leaves_this_month = (
-            db.query(Leave)
-            .filter(
-                Leave.employee_id == payload.employee_id,
-                Leave.leave_type.in_(["paid", "first_half", "second_half", "half_day"]),
-                Leave.status == "approved",
-                Leave.start_date >= month_start,
-                Leave.start_date < month_end,
-            )
-            .all()
+    if is_intern_or_contractor(employee.employee_type) and normalized_type in ("paid", "floater"):
+        flagged, exceeds_by, _ = _check_intern_monthly_limit(
+            db,
+            payload.employee_id,
+            payload.start_date,
+            payload.end_date,
+            payload.is_half_day or payload.leave_type in ("first_half", "second_half", "half_day"),
         )
-        used_days = sum(calc_days(l.start_date, l.end_date, l.is_half_day or l.leave_type in ("first_half", "second_half", "half_day")) for l in leaves_this_month)
-        req_is_half = payload.is_half_day or payload.leave_type in ("first_half", "second_half", "half_day")
-        req_days = calc_days(payload.start_date, payload.end_date, req_is_half)
-        
-        limit = 1 if is_intern_or_contractor(employee.employee_type) else float('inf')
-        if used_days + req_days > limit:
-            flagged = True
-            # if they already exceeded before this request, we only count this request's days OR the total excess
-            # Wait, if they had 0 limit left, this request exceeds by req_days.
-            # If they had 1 left, and requested 5, they exceed by 4.
-            exceeds_by = (used_days + req_days) - limit
 
     leave = Leave(
         employee_id=payload.employee_id,
@@ -1964,6 +1982,47 @@ def delete_leave(
 
 
 
+def _check_intern_monthly_limit(
+    db: Session,
+    employee_id: int,
+    start_date: date_type,
+    end_date: date_type,
+    is_half_day: bool,
+) -> tuple[bool, float, float]:
+    """Check whether an intern's paid/floater request exceeds the shared 1-day/month limit."""
+    from app.constants.leave_types import INTERN_MONTHLY_PAID_QUOTA
+
+    month_start = start_date.replace(day=1)
+    end_mo = start_date.month + 1 if start_date.month < 12 else 1
+    end_yr = start_date.year if start_date.month < 12 else start_date.year + 1
+    month_end = date_type(end_yr, end_mo, 1)
+    month_last_day = month_end - timedelta(days=1)
+
+    approved_leaves = (
+        db.query(Leave)
+        .filter(
+            Leave.employee_id == employee_id,
+            Leave.status == "approved",
+            Leave.start_date <= month_last_day,
+            Leave.end_date >= month_start,
+        )
+        .all()
+    )
+    used_days = sum(
+        get_working_days_count(
+            max(lv.start_date, month_start),
+            min(lv.end_date, month_last_day),
+            bool(lv.is_half_day or lv.leave_type in ("first_half", "second_half", "half_day")),
+        )
+        for lv in approved_leaves
+        if lv.start_date and lv.end_date and normalize_leave_type(lv.leave_type) in ("paid", "floater")
+    )
+    req_days = get_working_days_count(start_date, end_date, bool(is_half_day))
+    if used_days + req_days > INTERN_MONTHLY_PAID_QUOTA:
+        return True, (used_days + req_days) - INTERN_MONTHLY_PAID_QUOTA, req_days
+    return False, 0.0, req_days
+
+
 def _revalidate_pending_leaves_background(employee_id: int, db: Session):
     try:
         from app.services.slack_service import try_update_pm_leave_request_message
@@ -1971,42 +2030,29 @@ def _revalidate_pending_leaves_background(employee_id: int, db: Session):
         employee = db.query(Employee).filter(Employee.id == employee_id).first()
         if not employee: return
         
-        limit = 1 if is_intern_or_contractor(employee.employee_type) else float('inf')
+        if not is_intern_or_contractor(employee.employee_type):
+            return
         
-        # Get all pending paid leaves
-        pending_leaves = db.query(Leave).filter(
-            Leave.employee_id == employee_id,
-            Leave.leave_type == "paid",
-            Leave.status == "pending"
-        ).order_by(Leave.start_date.asc(), Leave.id.asc()).all()
+        # Get all pending paid/floater leaves (both share the 1-day/month limit)
+        pending_leaves = [
+            lv for lv in db.query(Leave).filter(
+                Leave.employee_id == employee_id,
+                Leave.status == "pending"
+            ).order_by(Leave.start_date.asc(), Leave.id.asc()).all()
+            if normalize_leave_type(lv.leave_type) in ("paid", "floater")
+        ]
         
         if not pending_leaves:
             return
-            
-        def calc_days(sd, ed, hd):
-            return 0.5 if hd else (ed - sd).days + 1
 
         for p_leave in pending_leaves:
-            month_start = p_leave.start_date.replace(day=1)
-            next_month = month_start.replace(day=28) + timedelta(days=4)
-            month_end = next_month.replace(day=1)
-            
-            approved_leaves = db.query(Leave).filter(
-                Leave.employee_id == employee_id,
-                Leave.leave_type == "paid",
-                Leave.status == "approved",
-                Leave.start_date >= month_start,
-                Leave.start_date < month_end,
-            ).all()
-            
-            used_days = sum(calc_days(l.start_date, l.end_date, l.is_half_day) for l in approved_leaves)
-            req_days = calc_days(p_leave.start_date, p_leave.end_date, p_leave.is_half_day)
-            
-            flagged = False
-            exceeds_by = 0
-            if used_days + req_days > limit:
-                flagged = True
-                exceeds_by = (used_days + req_days) - limit
+            is_half = bool(
+                p_leave.is_half_day
+                or p_leave.leave_type in ("first_half", "second_half", "half_day")
+            )
+            flagged, exceeds_by, req_days = _check_intern_monthly_limit(
+                db, employee_id, p_leave.start_date, p_leave.end_date, is_half
+            )
             
             # Did it change from False to True?
             if flagged and not p_leave.flagged:
