@@ -26,6 +26,7 @@ from app.models.user import User
 from app.models.employee import Employee
 from app.models.allocation import Allocation
 
+from app.constants.designations import uses_legacy_self_eval
 from app.constants.perf_params import (
     PERF_PARAM_NAME_SET,
     PERF_PARAM_WEIGHTS,
@@ -243,8 +244,10 @@ class PerfEvalCreate(BaseModel):
     @classmethod
     def check_params(cls, v):
         names = {p.name for p in v}
-        if names != PERF_PARAM_NAME_SET:
-            raise ValueError("parameter_values must cover exactly the seven fixed parameters")
+        if names != PERF_PARAM_NAME_SET and names != LEGACY_PERF_PARAM_NAME_SET:
+            raise ValueError(
+                "parameter_values must cover either the seven fixed parameters or the five legacy parameters"
+            )
         return v
 
 
@@ -919,15 +922,40 @@ def create_eval(
                 detail=f"Self-evaluations can only be submitted for the active month ({current_period}).",
             )
 
+    target_emp = db.query(Employee).filter(Employee.id == payload.employee_id).first()
+    is_self = current_user.employee_id == payload.employee_id or (
+        target_emp is not None and target_emp.email == current_user.email
+    )
+
     # Deliberately NOT has_team_read: submitting an evaluation *for* someone else is a
     # manager's action. A team lead falls through to the self-check below, so it can still
     # file its own self-evaluation and nobody else's.
-    if current_user.role not in ["admin", "pm", "hr"]:
-        is_self = current_user.employee_id == payload.employee_id
-        if not is_self:
-            emp = db.query(Employee).filter(Employee.id == payload.employee_id).first()
-            if not emp or emp.email != current_user.email:
-                raise HTTPException(status_code=403, detail="Access denied")
+    if current_user.role not in ["admin", "pm", "hr"] and not is_self:
+        raise HTTPException(status_code=403, detail="Access denied")
+
+    target_role = current_user.role if is_self else None
+    if not is_self and (not target_emp or not (target_emp.designation or "").strip()):
+        target_role = (
+            db.query(User.role)
+            .filter(User.employee_id == payload.employee_id)
+            .scalar()
+        )
+
+    use_legacy_form = uses_legacy_self_eval(
+        target_emp.designation if target_emp else None,
+        target_role,
+    )
+    submitted_names = {pv.name for pv in payload.parameter_values}
+    expected_names = LEGACY_PERF_PARAM_NAME_SET if use_legacy_form else PERF_PARAM_NAME_SET
+    if submitted_names != expected_names:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "This designation uses the 5-parameter self-evaluation form."
+                if use_legacy_form
+                else "This designation uses the 7-parameter self-evaluation form."
+            ),
+        )
     existing = (
         db.query(PerfEvaluation)
         .filter(
@@ -946,8 +974,10 @@ def create_eval(
     param_values = [
         {
             "name": pv.name,
-            "category": PERF_PARAM_CATEGORIES.get(pv.name),
-            "weight": PERF_PARAM_WEIGHTS.get(pv.name),
+            **({} if use_legacy_form else {
+                "category": PERF_PARAM_CATEGORIES.get(pv.name),
+                "weight": PERF_PARAM_WEIGHTS.get(pv.name),
+            }),
             "employee_rating": pv.employee_rating,
             "pm_rating": None,
             "approved": None,
@@ -998,6 +1028,16 @@ def review_eval(
     project_scope.require_employee_scope(
         db, current_user, ev.employee_id, action="review an evaluation"
     )
+
+    stored_names = {
+        row.get("name") for row in (ev.parameter_values or []) if row.get("name")
+    }
+    submitted_review_names = {p.name for p in payload.parameter_values}
+    if stored_names and submitted_review_names != stored_names:
+        raise HTTPException(
+            status_code=400,
+            detail="Review parameters must match the submitted evaluation's parameters.",
+        )
 
     # Merge the PM's review into the existing (employee-supplied) parameter rows.
     review_by_name = {p.name: p for p in payload.parameter_values}
