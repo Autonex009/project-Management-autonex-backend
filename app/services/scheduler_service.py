@@ -103,6 +103,8 @@ LUNCH_REPORT_SECOND_HOUR = int(os.getenv("LUNCH_REPORT_SECOND_HOUR", "12"))
 LUNCH_REPORT_SECOND_MINUTE = int(os.getenv("LUNCH_REPORT_SECOND_MINUTE", "0"))
 LUNCH_REPORT_PRIMARY_EMAIL = os.getenv("LUNCH_REPORT_PRIMARY_EMAIL", "jadhavashish061@gmail.com")
 LUNCH_REPORT_FALLBACK_EMAIL = os.getenv("LUNCH_REPORT_FALLBACK_EMAIL", "kisanjena40@gmail.com")
+# Temporarily disable daily lunch order email to the 2 Gmail recipients (set LUNCH_REPORT_EMAIL_ENABLED=true to re-enable)
+LUNCH_REPORT_EMAIL_ENABLED = os.getenv("LUNCH_REPORT_EMAIL_ENABLED", "false").lower() == "true"
 
 # Internship lifecycle alert — run once per day (default 9:00 AM IST)
 INTERNSHIP_ALERT_HOUR = int(os.getenv("INTERNSHIP_ALERT_HOUR", "9"))
@@ -1122,6 +1124,10 @@ def _scheduled_daily_project_report() -> None:
 
 def _scheduled_lunch_report() -> None:
     """Generate and email the daily lunch order PDF with zero connection leaks."""
+    if not LUNCH_REPORT_EMAIL_ENABLED:
+        logger.info("[scheduler] Daily lunch report email is temporarily disabled.")
+        return
+
     from app.utils.business_time import today_ist
     from app.constants.leave_types import is_fixed_holiday, is_weekend
     from app.services.lunch_report_service import _get_today_lunch_data, _build_pdf
