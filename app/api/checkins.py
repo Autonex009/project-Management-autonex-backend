@@ -1586,82 +1586,392 @@ def get_admin_checkins_paginated(
     return _build_paginated_checkins(db, query, page, limit, kpis, scoped_project_ids=None, sort_pending_priority=sort_pending_priority)
 
 from app.schemas.checkin import MatrixResponse, MatrixRow
+from app.models.leave import Leave
+from app.constants.leave_types import (
+    LEAVE_TYPE_LABELS,
+    is_weekend,
+    is_fixed_holiday,
+    get_fixed_holiday_name,
+)
 import calendar
+import math
+from datetime import timedelta
+from sqlalchemy import func
 
-def _get_matrix_data(db: Session, month_year: str, employee_ids: set) -> MatrixResponse:
+
+def _expand_leaves_by_employee_day(
+    db: Session, emp_ids: list[int], start_date, end_date
+) -> dict[tuple[int, int], dict]:
+    """Map (employee_id, day_of_month) -> leave metadata for approved/pending leaves."""
+    if not emp_ids:
+        return {}
+    leaves = (
+        db.query(
+            Leave.employee_id,
+            Leave.start_date,
+            Leave.end_date,
+            Leave.status,
+            Leave.leave_type,
+            Leave.reason,
+            Leave.is_half_day,
+            Leave.half_day_slot,
+        )
+        .filter(
+            Leave.employee_id.in_(emp_ids),
+            Leave.status.in_(["approved", "pending"]),
+            Leave.start_date <= end_date,
+            Leave.end_date >= start_date,
+        )
+        .all()
+    )
+    leave_map: dict[tuple[int, int], dict] = {}
+    for lv in leaves:
+        if not lv.start_date or not lv.end_date:
+            continue
+        cur = max(lv.start_date, start_date)
+        last = min(lv.end_date, end_date)
+        ltype_label = LEAVE_TYPE_LABELS.get(lv.leave_type or "", lv.leave_type or "Leave")
+        payload = {
+            "leave_status": lv.status,
+            "leave_type": lv.leave_type,
+            "leave_type_label": ltype_label,
+            "leave_reason": lv.reason,
+            "is_half_day": bool(lv.is_half_day),
+            "half_day_slot": lv.half_day_slot,
+        }
+        while cur <= last:
+            key = (lv.employee_id, cur.day)
+            existing = leave_map.get(key)
+            if existing is None or (existing["leave_status"] != "approved" and lv.status == "approved"):
+                leave_map[key] = payload
+            cur += timedelta(days=1)
+    return leave_map
+
+
+def _expand_wfh_by_employee_day(
+    db: Session, emp_ids: list[int], start_date, end_date
+) -> dict[tuple[int, int], dict]:
+    """Map (employee_id, day_of_month) -> WFH request metadata for approved/pending requests."""
+    if not emp_ids:
+        return {}
+    wfh_rows = (
+        db.query(
+            WFHRequest.employee_id,
+            WFHRequest.wfh_date,
+            WFHRequest.end_date,
+            WFHRequest.status,
+            WFHRequest.reason,
+        )
+        .filter(
+            WFHRequest.employee_id.in_(emp_ids),
+            WFHRequest.status.in_(["approved", "pending"]),
+            WFHRequest.wfh_date <= end_date,
+            func.coalesce(WFHRequest.end_date, WFHRequest.wfh_date) >= start_date,
+        )
+        .all()
+    )
+    wfh_map: dict[tuple[int, int], dict] = {}
+    for w in wfh_rows:
+        w_end = w.end_date or w.wfh_date
+        cur = max(w.wfh_date, start_date)
+        last = min(w_end, end_date)
+        payload = {
+            "wfh_status": w.status,
+            "wfh_reason": w.reason,
+        }
+        while cur <= last:
+            key = (w.employee_id, cur.day)
+            existing = wfh_map.get(key)
+            if existing is None or (existing["wfh_status"] != "approved" and w.status == "approved"):
+                wfh_map[key] = payload
+            cur += timedelta(days=1)
+    return wfh_map
+
+
+def _build_matrix_cell(
+    day_date,
+    today,
+    doj,
+    checkin_info: Optional[dict],
+    leave_info: Optional[dict],
+    wfh_info: Optional[dict],
+) -> Optional[dict]:
+    """Build enriched matrix cell dict with status, anomaly flags, and hover detail."""
+    if checkin_info:
+        time_str = checkin_info.get("time", "")
+        mode = checkin_info.get("mode", "")
+        cell: dict = {"time": time_str, "mode": mode}
+
+        if leave_info:
+            half_str = f" ({leave_info['half_day_slot'] or 'Half-Day'})" if leave_info.get("is_half_day") else ""
+            reason_str = f" — {leave_info['leave_reason']}" if leave_info.get("leave_reason") else ""
+            cell.update(leave_info)
+            cell["status"] = "checked_in_on_leave"
+            cell["checked_in_on_leave"] = True
+            cell["detail"] = (
+                f"Checked in {mode} at {time_str} while on "
+                f"{leave_info['leave_status']} {leave_info['leave_type_label']}{half_str}{reason_str}"
+            )
+            return cell
+
+        if mode == "WFO" and wfh_info:
+            reason_str = f" — {wfh_info['wfh_reason']}" if wfh_info.get("wfh_reason") else ""
+            cell.update(wfh_info)
+            cell["status"] = "wfo_on_wfh_request"
+            cell["wfo_on_wfh_request"] = True
+            cell["detail"] = (
+                f"Checked in WFO at {time_str} despite "
+                f"{wfh_info['wfh_status']} WFH request{reason_str}"
+            )
+            return cell
+
+        cell["status"] = "checked_in"
+        if wfh_info:
+            cell.update(wfh_info)
+            cell["detail"] = f"Checked in {mode} at {time_str} ({wfh_info['wfh_status']} WFH)"
+        else:
+            cell["detail"] = f"Checked in {mode} at {time_str}"
+        return cell
+
+    if leave_info:
+        half_str = f" ({leave_info['half_day_slot'] or 'Half-Day'})" if leave_info.get("is_half_day") else ""
+        reason_str = f" — {leave_info['leave_reason']}" if leave_info.get("leave_reason") else ""
+        status = "leave_approved" if leave_info["leave_status"] == "approved" else "leave_pending"
+        return {
+            "status": status,
+            **leave_info,
+            "detail": f"{leave_info['leave_status'].capitalize()} {leave_info['leave_type_label']}{half_str}{reason_str}",
+        }
+
+    if is_fixed_holiday(day_date):
+        holiday_name = get_fixed_holiday_name(day_date)
+        return {
+            "status": "holiday",
+            "holiday_name": holiday_name,
+            "detail": f"Holiday: {holiday_name}",
+        }
+
+    if is_weekend(day_date):
+        return None
+
+    if day_date > today:
+        if wfh_info:
+            reason_str = f" — {wfh_info['wfh_reason']}" if wfh_info.get("wfh_reason") else ""
+            return {
+                "status": f"wfh_{wfh_info['wfh_status']}",
+                **wfh_info,
+                "detail": f"{wfh_info['wfh_status'].capitalize()} WFH request{reason_str}",
+            }
+        return None
+
+    if doj and day_date < doj:
+        return None
+
+    cell = {"status": "missed_checkin"}
+    if wfh_info:
+        reason_str = f" — {wfh_info['wfh_reason']}" if wfh_info.get("wfh_reason") else ""
+        cell.update(wfh_info)
+        cell["detail"] = f"Missed check-in (had {wfh_info['wfh_status']} WFH request{reason_str})"
+    else:
+        cell["detail"] = "Missed check-in (no leave applied)"
+    return cell
+
+
+def _get_matrix_data(
+    db: Session,
+    month_year: str,
+    employee_ids: Optional[set],
+    page: int = 1,
+    limit: int = 50,
+    search: str = "",
+) -> MatrixResponse:
     from datetime import date
-    from sqlalchemy import text
+    from sqlalchemy import text, bindparam
+
+    page = max(1, page)
+    limit = max(1, min(limit, 200))
 
     y_str, m_str = month_year.split("-")
     y, m = int(y_str), int(m_str)
     days_in_month = calendar.monthrange(y, m)[1]
     start_date = date(y, m, 1)
     end_date = date(y, m, days_in_month)
-    
-    current_month_year = _get_ist_today().strftime("%Y-%m")
-    
-    emp_map = {}
-    if employee_ids is not None:
-        if not employee_ids:
-            return MatrixResponse(month_year=month_year, days_in_month=days_in_month, rows=[])
-        emps = db.query(Employee.id, Employee.name, Employee.avatar_url, Employee.designation).filter(Employee.id.in_(employee_ids), Employee.status == "active").all()
-    else:
-        emps = db.query(Employee.id, Employee.name, Employee.avatar_url, Employee.designation).filter(Employee.status == "active").all()
-        employee_ids = {e.id for e in emps}
-        
-    for e in emps:
-        emp_map[e.id] = MatrixRow(
-            employee_id=e.id, 
-            name=e.name, 
-            avatar_url=e.avatar_url, 
-            designation=e.designation,
-            checkins={}
+
+    today = _get_ist_today()
+    current_month_year = today.strftime("%Y-%m")
+
+    if employee_ids is not None and not employee_ids:
+        return MatrixResponse(
+            month_year=month_year,
+            days_in_month=days_in_month,
+            total=0,
+            page=page,
+            limit=limit,
+            total_pages=0,
+            rows=[],
         )
 
-    if not emp_map:
-        return MatrixResponse(month_year=month_year, days_in_month=days_in_month, rows=[])
-        
+    emp_query = db.query(
+        Employee.id,
+        Employee.name,
+        Employee.avatar_url,
+        Employee.designation,
+        Employee.date_of_joining,
+    ).filter(Employee.status == "active")
+
+    if employee_ids is not None:
+        emp_query = emp_query.filter(Employee.id.in_(employee_ids))
+    if search and search.strip():
+        emp_query = emp_query.filter(Employee.name.ilike(f"%{search.strip()}%"))
+
+    total = emp_query.count()
+    total_pages = math.ceil(total / limit) if total > 0 else 0
+    emps = (
+        emp_query.order_by(Employee.name.asc(), Employee.id.asc())
+        .offset((page - 1) * limit)
+        .limit(limit)
+        .all()
+    )
+
+    if not emps:
+        return MatrixResponse(
+            month_year=month_year,
+            days_in_month=days_in_month,
+            total=total,
+            page=page,
+            limit=limit,
+            total_pages=total_pages,
+            rows=[],
+        )
+
+    page_emp_ids = [e.id for e in emps]
+    raw_checkins: dict[tuple[int, int], dict] = {}
+
     if month_year == current_month_year:
-        query_sql = """
-            SELECT employee_id, EXTRACT(DAY FROM checkin_date)::TEXT as day_str, 
-                   TO_CHAR(checked_in_at AT TIME ZONE 'Asia/Kolkata', 'HH24:MI') as time, work_mode
-            FROM daily_checkins
-            WHERE checkin_date >= :start_date AND checkin_date <= :end_date
-        """
-        params = {"start_date": start_date, "end_date": end_date}
-        if employee_ids:
-            query_sql += " AND employee_id = ANY(:emp_ids)"
-            params["emp_ids"] = list(employee_ids)
-
-        res = db.execute(text(query_sql), params).fetchall()
-        for r in res:
-            eid, dstr, t, mode = r
-            if eid in emp_map:
-                emp_map[eid].checkins[dstr] = {"time": t, "mode": mode}
+        chk_rows = (
+            db.query(
+                DailyCheckIn.employee_id,
+                DailyCheckIn.checkin_date,
+                DailyCheckIn.checked_in_at,
+                DailyCheckIn.work_mode,
+            )
+            .filter(
+                DailyCheckIn.checkin_date >= start_date,
+                DailyCheckIn.checkin_date <= end_date,
+                DailyCheckIn.employee_id.in_(page_emp_ids),
+            )
+            .all()
+        )
+        for r in chk_rows:
+            if r.checked_in_at:
+                dt_ist = (
+                    r.checked_in_at.replace(tzinfo=timezone.utc).astimezone(IST)
+                    if r.checked_in_at.tzinfo is None
+                    else r.checked_in_at.astimezone(IST)
+                )
+                time_str = dt_ist.strftime("%H:%M")
+            else:
+                time_str = ""
+            raw_checkins[(r.employee_id, r.checkin_date.day)] = {
+                "time": time_str,
+                "mode": r.work_mode,
+            }
     else:
-        query_sql = """
-            SELECT employee_id, checkin_matrix
-            FROM historical_checkins_matrix
-            WHERE month_year = :my
-        """
-        params = {"my": month_year}
-        if employee_ids:
-            query_sql += " AND employee_id = ANY(:emp_ids)"
-            params["emp_ids"] = list(employee_ids)
+        loaded_from_view = False
+        try:
+            stmt = text(
+                """
+                SELECT employee_id, checkin_matrix
+                FROM historical_checkins_matrix
+                WHERE month_year = :my AND employee_id IN :emp_ids
+                """
+            ).bindparams(bindparam("emp_ids", expanding=True))
+            res = db.execute(stmt, {"my": month_year, "emp_ids": page_emp_ids}).fetchall()
+            for eid, matrix in res:
+                if matrix:
+                    for dstr, info in matrix.items():
+                        if str(dstr).isdigit():
+                            raw_checkins[(eid, int(dstr))] = info
+            loaded_from_view = True
+        except Exception:
+            loaded_from_view = False
 
-        res = db.execute(text(query_sql), params).fetchall()
-        for r in res:
-            eid, matrix = r
-            if eid in emp_map and matrix:
-                emp_map[eid].checkins = matrix
-                
-    rows = list(emp_map.values())
-    rows.sort(key=lambda x: x.name)
-    return MatrixResponse(month_year=month_year, days_in_month=days_in_month, rows=rows)
+        if not loaded_from_view:
+            chk_rows = (
+                db.query(
+                    DailyCheckIn.employee_id,
+                    DailyCheckIn.checkin_date,
+                    DailyCheckIn.checked_in_at,
+                    DailyCheckIn.work_mode,
+                )
+                .filter(
+                    DailyCheckIn.checkin_date >= start_date,
+                    DailyCheckIn.checkin_date <= end_date,
+                    DailyCheckIn.employee_id.in_(page_emp_ids),
+                )
+                .all()
+            )
+            for r in chk_rows:
+                if r.checked_in_at:
+                    dt_ist = (
+                        r.checked_in_at.replace(tzinfo=timezone.utc).astimezone(IST)
+                        if r.checked_in_at.tzinfo is None
+                        else r.checked_in_at.astimezone(IST)
+                    )
+                    time_str = dt_ist.strftime("%H:%M")
+                else:
+                    time_str = ""
+                raw_checkins[(r.employee_id, r.checkin_date.day)] = {
+                    "time": time_str,
+                    "mode": r.work_mode,
+                }
+
+    leave_map = _expand_leaves_by_employee_day(db, page_emp_ids, start_date, end_date)
+    wfh_map = _expand_wfh_by_employee_day(db, page_emp_ids, start_date, end_date)
+
+    rows: list[MatrixRow] = []
+    for e in emps:
+        emp_checkins: dict[str, dict] = {}
+        for day_num in range(1, days_in_month + 1):
+            day_date = date(y, m, day_num)
+            cell = _build_matrix_cell(
+                day_date=day_date,
+                today=today,
+                doj=e.date_of_joining,
+                checkin_info=raw_checkins.get((e.id, day_num)),
+                leave_info=leave_map.get((e.id, day_num)),
+                wfh_info=wfh_map.get((e.id, day_num)),
+            )
+            if cell is not None:
+                emp_checkins[str(day_num)] = cell
+
+        rows.append(
+            MatrixRow(
+                employee_id=e.id,
+                name=e.name,
+                avatar_url=e.avatar_url,
+                designation=e.designation,
+                checkins=emp_checkins,
+            )
+        )
+
+    return MatrixResponse(
+        month_year=month_year,
+        days_in_month=days_in_month,
+        total=total,
+        page=page,
+        limit=limit,
+        total_pages=total_pages,
+        rows=rows,
+    )
+
 
 @router.get("/team/matrix", response_model=MatrixResponse)
 def get_team_matrix(
     month_year: str,
+    page: int = 1,
+    limit: int = 50,
+    search: str = "",
     db: Session = Depends(get_db),
     current_user: User = Depends(require_role("pm", "team_lead")),
 ):
@@ -1669,22 +1979,34 @@ def get_team_matrix(
     if not scoped_project_ids:
         y, m = map(int, month_year.split("-"))
         _, d = calendar.monthrange(y, m)
-        return MatrixResponse(month_year=month_year, days_in_month=d, rows=[])
-        
+        return MatrixResponse(
+            month_year=month_year,
+            days_in_month=d,
+            total=0,
+            page=max(1, page),
+            limit=max(1, min(limit, 200)),
+            total_pages=0,
+            rows=[],
+        )
+
     allocs = db.query(Allocation.employee_id).filter(
-        Allocation.sub_project_id.in_(scoped_project_ids), 
-        Allocation.is_active == True
+        Allocation.sub_project_id.in_(scoped_project_ids),
+        Allocation.is_active == True,
     ).all()
     emp_ids = {a.employee_id for a in allocs if a.employee_id}
-    return _get_matrix_data(db, month_year, emp_ids)
+    return _get_matrix_data(db, month_year, emp_ids, page=page, limit=limit, search=search)
+
 
 @router.get("/admin/matrix", response_model=MatrixResponse)
 def get_admin_matrix(
     month_year: str,
+    page: int = 1,
+    limit: int = 50,
+    search: str = "",
     db: Session = Depends(get_db),
     current_user: User = Depends(require_role("admin", "hr")),
 ):
-    return _get_matrix_data(db, month_year, None)
+    return _get_matrix_data(db, month_year, None, page=page, limit=limit, search=search)
 
 
 from datetime import timedelta
