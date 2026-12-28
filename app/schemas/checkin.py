@@ -181,6 +181,10 @@ class MatrixRow(BaseModel):
 class MatrixResponse(BaseModel):
     month_year: str
     days_in_month: int
+    total: int = 0
+    page: int = 1
+    limit: int = 50
+    total_pages: int = 0
     rows: List[MatrixRow] = []
 
 
