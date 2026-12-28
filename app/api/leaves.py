@@ -1034,17 +1034,22 @@ def validate_consecutive_leaves(
                 leave_working_days.add(cur)
             cur += timedelta(days=1)
 
-    # Loop day-by-day in the window and track consecutive working day run
+    # Loop day-by-day in the window and track consecutive working day run per calendar month
     consecutive_run = 0
+    current_ym = None
     cur = window_start
     while cur <= window_end:
+        ym = (cur.year, cur.month)
+        if ym != current_ym:
+            consecutive_run = 0
+            current_ym = ym
         if not is_weekend(cur) and not is_fixed_holiday(cur):
             if cur in leave_working_days:
                 consecutive_run += 1
                 if consecutive_run > 5:
                     raise HTTPException(
                         status_code=400,
-                        detail="Safe guard triggered: You cannot apply for more than 5 consecutive leaves."
+                        detail="Safe guard triggered: You cannot apply for more than 5 consecutive leaves in the same month."
                     )
             else:
                 consecutive_run = 0

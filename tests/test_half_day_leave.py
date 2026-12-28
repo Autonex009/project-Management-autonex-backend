@@ -531,21 +531,21 @@ def test_consecutive_leaves_fixed_holiday_ignored(client_and_db):
     client, db = client_and_db
     emp, admin = _seed_employee(db)
 
-    # Muharram is June 26, 2026 (Friday) - a fixed holiday.
-    # Apply for Tuesday (2026-06-23) to Thursday (2026-06-25) -> 3 days.
+    # Ganesh Chaturthi is Sept 14, 2026 (Monday) - a fixed holiday.
+    # Apply for Wednesday (2026-09-09) to Friday (2026-09-11) -> 3 days.
     db.add(Leave(employee_id=emp.id, leave_type="paid",
-                 start_date=date(2026, 6, 23), end_date=date(2026, 6, 25),
+                 start_date=date(2026, 9, 9), end_date=date(2026, 9, 11),
                  status="approved"))
     db.commit()
 
-    # Now apply for Monday (2026-06-29) -> 1 day.
-    # Tue-Thu (3 days) + Friday (Holiday, skipped) + Sat/Sun (Weekend, skipped) + Monday (1 day) = 4 days
+    # Now apply for Tuesday (2026-09-15) -> 1 day.
+    # Wed-Fri (3 days) + Sat/Sun (Weekend, skipped) + Mon (Holiday, skipped) + Tue (1 day) = 4 days
     # This should SUCCEED now because threshold is 5.
     payload_4 = {
         "employee_id": emp.id,
         "leave_type": "paid",
-        "start_date": "2026-06-29",
-        "end_date": "2026-06-29",
+        "start_date": "2026-09-15",
+        "end_date": "2026-09-15",
         "reason": "Split bridging weekend and holiday (4 days total)"
     }
     resp = client.post("/api/leaves", json=payload_4)
@@ -555,20 +555,20 @@ def test_consecutive_leaves_fixed_holiday_ignored(client_and_db):
     db.query(Leave).delete()
     db.commit()
 
-    # Re-apply Tuesday to Thursday (3 days)
+    # Re-apply Wednesday to Friday (3 days)
     db.add(Leave(employee_id=emp.id, leave_type="paid",
-                 start_date=date(2026, 6, 23), end_date=date(2026, 6, 25),
+                 start_date=date(2026, 9, 9), end_date=date(2026, 9, 11),
                  status="approved"))
     db.commit()
 
-    # Now apply for Monday (2026-06-29) to Tuesday (2026-06-30) -> 2 days.
-    # Tue-Thu (3 days) + Friday (Holiday, skipped) + Sat/Sun (Weekend, skipped) + Mon-Tue (2 days) = 5 days
+    # Now apply for Tuesday (2026-09-15) to Wednesday (2026-09-16) -> 2 days.
+    # Wed-Fri (3 days) + Sat/Sun (Weekend, skipped) + Mon (Holiday, skipped) + Tue-Wed (2 days) = 5 days
     # This should SUCCEED
     payload_5 = {
         "employee_id": emp.id,
         "leave_type": "paid",
-        "start_date": "2026-06-29",
-        "end_date": "2026-06-30",
+        "start_date": "2026-09-15",
+        "end_date": "2026-09-16",
         "reason": "Split bridging weekend and holiday (5 days total)"
     }
     resp = client.post("/api/leaves", json=payload_5)
@@ -578,20 +578,20 @@ def test_consecutive_leaves_fixed_holiday_ignored(client_and_db):
     db.query(Leave).delete()
     db.commit()
 
-    # Re-apply Tuesday to Thursday (3 days)
+    # Re-apply Wednesday to Friday (3 days)
     db.add(Leave(employee_id=emp.id, leave_type="paid",
-                 start_date=date(2026, 6, 23), end_date=date(2026, 6, 25),
+                 start_date=date(2026, 9, 9), end_date=date(2026, 9, 11),
                  status="approved"))
     db.commit()
 
-    # Now apply for Monday (2026-06-29) to Wednesday (2026-07-01) -> 3 days.
-    # Tue-Thu (3 days) + Friday (Holiday, skipped) + Sat/Sun (Weekend, skipped) + Mon-Wed (3 days) = 6 days
+    # Now apply for Tuesday (2026-09-15) to Thursday (2026-09-17) -> 3 days.
+    # Wed-Fri (3 days) + Sat/Sun (Weekend, skipped) + Mon (Holiday, skipped) + Tue-Thu (3 days) = 6 days
     # This should FAIL
     payload_6 = {
         "employee_id": emp.id,
         "leave_type": "paid",
-        "start_date": "2026-06-29",
-        "end_date": "2026-07-01",
+        "start_date": "2026-09-15",
+        "end_date": "2026-09-17",
         "reason": "Split bridging weekend and holiday (6 days total)"
     }
     resp = client.post("/api/leaves", json=payload_6)
@@ -765,4 +765,40 @@ def test_special_case_consecutive_leave_bypass(client_and_db):
         }
         resp_after = client.post("/api/leaves", json=payload_after)
         assert resp_after.status_code == 201
+
+
+def test_consecutive_leaves_across_month_year_boundary(client_and_db):
+    client, db = client_and_db
+    emp, admin = _seed_employee(db)
+
+    # Approved leave on 2026-12-31 (1 working day in Dec 2026)
+    db.add(Leave(employee_id=emp.id, leave_type="paid",
+                 start_date=date(2026, 12, 31), end_date=date(2026, 12, 31),
+                 status="approved"))
+    db.commit()
+
+    # Applying 2027-01-04 to 2027-01-08 (5 working days in Jan 2027) -> Should SUCCEED
+    # because Dec 2026 (1 day) and Jan 2027 (5 days) are in different months/years.
+    ist_tz = timezone(timedelta(hours=5, minutes=30))
+    mocked_dt = datetime(2026, 12, 28, 10, 0, tzinfo=ist_tz)
+    with patch("app.api.leaves.get_current_ist_datetime", return_value=mocked_dt):
+        resp_ok = client.post("/api/leaves", json={
+            "employee_id": emp.id,
+            "leave_type": "paid",
+            "start_date": "2027-01-04",
+            "end_date": "2027-01-08",
+            "reason": "5 working days in Jan 2027 after Dec 31 leave"
+        })
+        assert resp_ok.status_code == 201
+
+        # Adding 2027-01-11 (6th consecutive working day in Jan 2027) -> Should FAIL
+        resp_fail = client.post("/api/leaves", json={
+            "employee_id": emp.id,
+            "leave_type": "paid",
+            "start_date": "2027-01-11",
+            "end_date": "2027-01-11",
+            "reason": "6th consecutive working day in Jan 2027"
+        })
+        assert resp_fail.status_code == 400
+        assert "Safe guard triggered" in resp_fail.json()["detail"]
 
