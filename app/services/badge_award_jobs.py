@@ -125,6 +125,31 @@ def run_monthly_badge_job() -> dict:
         db.close()
 
 
+def award_badges_after_user_sync(employee_id: int, start: date, end: date) -> int:
+    """Re-check one person's hours badges once their Encord hours for [start, end] changed.
+
+    Covers the same periods as the scheduled jobs, the previous week and month: earlier
+    badges have expired, and the current period is not over yet.
+    """
+    db = SessionLocal()
+    try:
+        awarded = 0
+        for (first, last), award in (
+            (get_previous_week_range(), award_weekly_badges),
+            (get_previous_month_range(), award_monthly_badges),
+        ):
+            if first <= end and last >= start:
+                ranked = _get_ranked_hours(db, first, last)
+                awarded += award(db, first, last, ranked, target_employee_id=employee_id)
+        db.commit()
+        return awarded
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
 def run_tenure_and_yearly_job() -> dict:
     """Run daily – check tenure + yearly milestones."""
     db = SessionLocal()

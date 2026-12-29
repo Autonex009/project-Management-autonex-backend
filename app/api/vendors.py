@@ -36,7 +36,7 @@ class VendorResponse(BaseModel):
 
 
 @router.get("", response_model=List[VendorResponse])
-def list_vendors(db: Session = Depends(get_db)):
+def list_vendors(db: Session = Depends(get_db, scope="function")):
     return db.query(Vendor).order_by(Vendor.name.asc()).all()
 
 
@@ -44,7 +44,7 @@ def list_vendors(db: Session = Depends(get_db)):
 def create_vendor(
     payload: VendorCreate,
     http_request: Request,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     existing = db.query(Vendor).filter(Vendor.name.ilike(payload.name)).first()
@@ -78,7 +78,7 @@ def create_vendor(
 def delete_vendor(
     vendor_id: int,
     http_request: Request,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     vendor = db.query(Vendor).filter(Vendor.id == vendor_id).first()

@@ -14,6 +14,7 @@ from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy import func, or_, and_, case, exists, text
 
 from app.db.database import get_db
+from app.services.view_cache import cached_get
 from app.models.user import User
 from app.models.employee import Employee
 from app.models.notification import Notification
@@ -609,7 +610,7 @@ def _ensure_unique_active_assessment_title(
 def create_assessment(
     payload: AssessmentCreate,
     request: Request,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_assessment_admin),
 ):
     """Admin/HR only: Creates a new assessment blueprint in draft state."""
@@ -685,7 +686,7 @@ def list_assessments(
     ),
     limit: int = Query(100, ge=1, le=500),
     offset: int = Query(0, ge=0),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_assessment_admin),
 ):
     """Admin/HR only: Lists assessment blueprints; the heavy test_config is opt-in via include_config."""
@@ -735,7 +736,7 @@ def list_assessments(
 
 @router.get("/my/enrollments", response_model=List[CandidateScorecardResponse])
 def get_my_assessments(
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     """Candidate endpoint: Lists all assessments assigned to the current employee (answer keys & flags stripped)."""
@@ -773,7 +774,7 @@ def list_team_scorecards(
     flagged_only: bool = Query(False),
     limit: int = Query(100, ge=1, le=500),
     offset: int = Query(0, ge=0),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_assessment_viewer),
 ):
     """
@@ -849,7 +850,7 @@ def list_admin_enrollments(
     search: Optional[str] = Query(None),
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=200),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_assessment_viewer),
 ):
     """
@@ -919,17 +920,11 @@ def list_admin_enrollments(
     status_counts = {st: int(cnt) for st, cnt in status_rows}
     total_base = sum(status_counts.values())
 
-    flagged_enr_ids_subq = (
-        db.query(AssessmentAttempt.enrollment_id)
-        .filter(AssessmentAttempt.is_flagged == True)
-        .scalar_subquery()
+    flagged_count = 0
+    has_flagged_attempt = exists().where(
+        AssessmentAttempt.enrollment_id == AssessmentEnrollment.id,
+        AssessmentAttempt.is_flagged == True,
     )
-    flagged_count = (
-        db.query(func.count(AssessmentEnrollment.id))
-        .join(Employee, Employee.id == AssessmentEnrollment.employee_id)
-        .filter(*base_filters, AssessmentEnrollment.id.in_(flagged_enr_ids_subq))
-        .scalar()
-    ) or 0 if total_base > 0 else 0
 
     passed_n = status_counts.get("passed", 0)
     failed_n = status_counts.get("failed", 0)
@@ -964,6 +959,7 @@ def list_admin_enrollments(
                 func.coalesce(func.sum(case((attempted_expr, 1), else_=0)), 0),
                 func.coalesce(func.sum(case((not_started_expr, 1), else_=0)), 0),
                 func.coalesce(func.sum(case((and_(attempted_expr, passed_eval_expr), 1), else_=0)), 0),
+                func.coalesce(func.sum(case((has_flagged_attempt, 1), else_=0)), 0),
             )
             .join(Employee, Employee.id == AssessmentEnrollment.employee_id)
             .filter(*base_filters)
@@ -974,6 +970,7 @@ def list_admin_enrollments(
             not_started_n = int(sit_row[1] or 0)
             latest_passed_n = int(sit_row[2] or 0)
             latest_failed_n = max(0, attempted_n - latest_passed_n)
+            flagged_count = int(sit_row[3] or 0)
 
         ready_videos = (
             db.query(func.count(AssessmentRecording.id))
@@ -1018,7 +1015,7 @@ def list_admin_enrollments(
     if status_filter:
         row_filters.append(AssessmentEnrollment.status == status_filter)
     if flagged_only:
-        row_filters.append(AssessmentEnrollment.id.in_(flagged_enr_ids_subq))
+        row_filters.append(has_flagged_attempt)
 
     offset = (page - 1) * page_size
     enrollments = (
@@ -1085,7 +1082,7 @@ def list_admin_enrollments(
 @router.get("/admin/enrollments/{enrollment_id}/row")
 def get_admin_enrollment_row(
     enrollment_id: int,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_assessment_viewer),
 ):
     """Surgical Cache-Surgery row refresh endpoint for a single enrollment."""
@@ -1118,9 +1115,9 @@ def get_admin_enrollment_row(
     )
 
 
-@router.get("/admin/filters")
+@cached_get(router, "/admin/filters")
 def get_evaluator_filter_options(
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_assessment_viewer),
 ):
     """
@@ -1172,7 +1169,7 @@ async def send_manual_assessment_reminders(
     payload: ManualReminderRequest,
     request: Request,
     background_tasks: BackgroundTasks,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_assessment_admin),
 ):
     """
@@ -1380,7 +1377,7 @@ def list_assessment_scorecards(
     flagged_only: bool = Query(False),
     limit: int = Query(100, ge=1, le=500),
     offset: int = Query(0, ge=0),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_assessment_viewer),
 ):
     """Scoped evaluator endpoint returning scorecards for a specific assessment."""
@@ -1399,7 +1396,7 @@ def list_assessment_scorecards(
 @router.get("/{assessment_id}", response_model=AssessmentDetailResponse)
 def get_assessment_blueprint(
     assessment_id: int,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_assessment_admin),
 ):
     """Admin/HR only: Returns complete blueprint including answers, category pools, and explanations."""
@@ -1412,7 +1409,7 @@ def get_assessment_blueprint(
 @router.get("/{assessment_id}/overview", response_model=AssessmentOverviewResponse)
 def get_assessment_overview(
     assessment_id: int,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     """
@@ -1467,7 +1464,7 @@ def update_assessment(
     assessment_id: int,
     payload: AssessmentUpdate,
     request: Request,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_assessment_admin),
 ):
     """Admin/HR only: Updates assessment blueprint. Enforces publish validation when publishing."""
@@ -1594,7 +1591,7 @@ def update_assessment(
 def archive_assessment(
     assessment_id: int,
     request: Request,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_assessment_admin),
 ):
     """Admin/HR only: Soft-archives an assessment, deactivates its assignments, and cancels unstarted enrollments."""
@@ -1629,7 +1626,7 @@ def restore_assessment(
     assessment_id: int,
     request: Request,
     payload: Optional[AssessmentRestore] = Body(default=None),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_assessment_admin),
 ):
     """
@@ -1714,7 +1711,7 @@ def restore_assessment(
 def start_or_resume_attempt(
     enrollment_id: int,
     payload: Optional[StartAttemptRequest] = None,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     """
@@ -1902,7 +1899,7 @@ def start_or_resume_attempt(
 def autosave_draft(
     attempt_id: int,
     payload: DraftAutosaveRequest,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     """
@@ -1987,7 +1984,7 @@ def autosave_draft(
 def ingest_attempt_telemetry(
     attempt_id: int,
     payload: TelemetryIngestRequest,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     """
@@ -2029,7 +2026,7 @@ def ingest_attempt_telemetry(
 def submit_attempt(
     attempt_id: int,
     payload: SubmitAttemptRequest,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     """
@@ -2129,7 +2126,7 @@ def grant_retest(
     enrollment_id: int,
     payload: GrantRetestRequest,
     request: Request,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_assessment_admin),
 ):
     """
@@ -2245,7 +2242,7 @@ def extend_candidate_deadline(
     enrollment_id: int,
     payload: CandidateDeadlineExtendRequest,
     request: Request,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_assessment_admin),
 ):
     """Admin/HR only: Grants individual candidate deadline extension (Never Shorten enforced)."""
@@ -2319,7 +2316,7 @@ def extend_candidate_deadline(
 @router.post("/attempts/{attempt_id}/recording/upload-url", status_code=status.HTTP_200_OK)
 def get_recording_upload_url(
     attempt_id: int,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     """
@@ -2395,7 +2392,7 @@ def get_recording_upload_url(
 async def upload_local_recording_fallback(
     attempt_id: int,
     request: Request,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     """Local dev/test storage fallback streamed to disk without blocking the event loop or holding DB locks."""
@@ -2487,7 +2484,7 @@ async def upload_local_recording_fallback(
 @router.get("/attempts/{attempt_id}/recording/local")
 def play_local_recording_fallback(
     attempt_id: int,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_assessment_viewer),
 ):
     """Scoped evaluator local dev storage playback fallback."""
@@ -2529,7 +2526,7 @@ def play_local_recording_fallback(
 @router.post("/attempts/{attempt_id}/recording/finalize", status_code=status.HTTP_200_OK)
 def finalize_recording_upload(
     attempt_id: int,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     """
@@ -2610,7 +2607,7 @@ def finalize_recording_upload(
 @router.get("/results/{attempt_id}/recording/play-url", status_code=status.HTTP_200_OK)
 def get_recording_play_url(
     attempt_id: int,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_assessment_viewer),
 ):
     """
@@ -2661,7 +2658,7 @@ def get_recording_play_url(
 @router.get("/results/{attempt_id}/logs", response_model=List[AssessmentLogResponse])
 def get_attempt_proctoring_logs(
     attempt_id: int,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_assessment_viewer),
 ):
     """
@@ -2693,7 +2690,7 @@ def get_attempt_proctoring_logs(
 )
 def get_scorecard(
     enrollment_id: int,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     """

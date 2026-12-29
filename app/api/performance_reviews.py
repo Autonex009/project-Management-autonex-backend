@@ -75,7 +75,7 @@ def list_reviews(
     review_type: Optional[str] = None,
     page: int = Query(1, ge=1),
     limit: int = Query(25, ge=1, le=100),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     page_num = page if isinstance(page, int) else int(getattr(page, "default", 1))
@@ -128,7 +128,7 @@ def list_reviews(
 @router.get("/{review_id}", response_model=PerformanceReviewResponse)
 def get_review(
     review_id: int,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     review = db.query(PerformanceReview).filter(PerformanceReview.id == review_id).first()
@@ -145,7 +145,7 @@ def get_review(
 @router.post("", response_model=PerformanceReviewResponse, status_code=201)
 def create_review(
     payload: PerformanceReviewCreate,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     project_scope.require_employee_scope(
@@ -167,7 +167,7 @@ def create_review(
 def update_review(
     review_id: int,
     payload: PerformanceReviewUpdate,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     review = db.query(PerformanceReview).filter(PerformanceReview.id == review_id).first()
@@ -189,7 +189,7 @@ def update_review(
 @router.delete("/{review_id}")
 def delete_review(
     review_id: int,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     review = db.query(PerformanceReview).filter(PerformanceReview.id == review_id).first()

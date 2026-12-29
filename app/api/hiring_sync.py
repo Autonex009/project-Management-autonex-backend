@@ -11,7 +11,7 @@ router = APIRouter(prefix="/api/hiring", tags=["Hiring Sync"], dependencies=[Dep
 
 
 @router.get("/preview")
-def preview_hired_candidates(db: Session = Depends(get_db)):
+def preview_hired_candidates(db: Session = Depends(get_db, scope="function")):
     """Show which hired candidates would be imported — no DB writes."""
     try:
         candidates = fetch_hired_candidates()
@@ -41,7 +41,7 @@ def preview_hired_candidates(db: Session = Depends(get_db)):
 
 
 @router.post("/sync")
-def sync_hired_candidates(db: Session = Depends(get_db)):
+def sync_hired_candidates(db: Session = Depends(get_db, scope="function")):
     """
     Manually trigger the hiring sync.
     The same logic also runs automatically every 12 hours via the background scheduler.

@@ -36,7 +36,7 @@ CANTEEN_DEFAULT_MANAGERS = {"jadhavashish061@gmail.com"}
 CANTEEN_MANAGERS_SETTING_KEY = "canteen_manager_emails"
 
 # Zero-DB Connection L1 Cache for authorized canteen managers (5-min TTL)
-canteen_managers_l1_cache = InMemoryTTLCache(ttl_seconds=300.0, max_size=10)
+canteen_managers_l1_cache = InMemoryTTLCache(ttl_seconds=300.0, max_size=10, tables=("company_settings",))
 
 
 def get_canteen_authorized_emails(db: Optional[Session] = None) -> set:
@@ -60,7 +60,7 @@ def get_canteen_authorized_emails(db: Optional[Session] = None) -> set:
 
 
 def require_canteen_manager(
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ) -> User:
     """Authorize admins, HR, or explicitly designated canteen managers."""
@@ -76,7 +76,7 @@ def require_canteen_manager(
 
 
 # Tier 1: In-process RAM TTL Cache (0.001 ms, protects Redis during 10 AM rush)
-canteen_menu_l1_cache = InMemoryTTLCache(ttl_seconds=60.0, max_size=10)
+canteen_menu_l1_cache = InMemoryTTLCache(ttl_seconds=60.0, max_size=10, tables=("company_settings",))
 
 
 def _is_secret(key: str) -> bool:
@@ -186,7 +186,7 @@ def get_canteen_menu():
 def update_canteen_menu(
     payload: CanteenMenuPayload,
     http_request: Request,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_canteen_manager),
 ):
     """Update daily canteen lunch menu (Admin, HR, or authorized canteen managers).
@@ -255,13 +255,13 @@ def get_current_admin_ip(http_request: Request):
 
 
 @router.get("", response_model=List[CompanySettingResponse], dependencies=[Depends(require_role("admin"))])
-def list_settings(db: Session = Depends(get_db)):
+def list_settings(db: Session = Depends(get_db, scope="function")):
     """Return all company settings."""
     return db.query(CompanySetting).order_by(CompanySetting.key).all()
 
 
 @router.get("/{key}", response_model=CompanySettingResponse, dependencies=[Depends(require_role("admin"))])
-def get_setting(key: str, db: Session = Depends(get_db)):
+def get_setting(key: str, db: Session = Depends(get_db, scope="function")):
     """Return a single setting by its key."""
     setting = db.query(CompanySetting).filter(CompanySetting.key == key).first()
     if not setting:
@@ -274,7 +274,7 @@ def upsert_setting(
     key: str,
     payload: CompanySettingUpsert,
     http_request: Request,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin")),
 ):
     """Create or update a setting by its key (admin-only)."""
@@ -338,21 +338,6 @@ def upsert_setting(
     db.commit()
     db.refresh(setting)
 
-    # Invalidate in-memory IP policy cache immediately
-    if key in ("checkin_ip_list", "checkin_ip_restriction_enabled"):
-        try:
-            from app.api.checkins import invalidate_checkin_ip_cache
-            invalidate_checkin_ip_cache()
-        except Exception as exc:
-            logger.warning(f"Failed to invalidate checkin IP cache: {exc}")
-
-    if key == "weekly_comp_hourly_rate":
-        try:
-            from app.services.weekly_compensation_service import invalidate_weekly_comp_rate_cache
-            invalidate_weekly_comp_rate_cache()
-        except Exception as exc:
-            logger.warning(f"Failed to invalidate weekly comp rate cache: {exc}")
-
     return setting
 
 
@@ -360,7 +345,7 @@ def upsert_setting(
 def delete_setting(
     key: str,
     http_request: Request,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin")),
 ):
     """Delete a setting by its key (admin-only)."""
@@ -388,20 +373,5 @@ def delete_setting(
 
     db.delete(setting)
     db.commit()
-
-    # Invalidate in-memory IP policy cache immediately
-    if key in ("checkin_ip_list", "checkin_ip_restriction_enabled"):
-        try:
-            from app.api.checkins import invalidate_checkin_ip_cache
-            invalidate_checkin_ip_cache()
-        except Exception as exc:
-            logger.warning(f"Failed to invalidate checkin IP cache: {exc}")
-
-    if key == "weekly_comp_hourly_rate":
-        try:
-            from app.services.weekly_compensation_service import invalidate_weekly_comp_rate_cache
-            invalidate_weekly_comp_rate_cache()
-        except Exception as exc:
-            logger.warning(f"Failed to invalidate weekly comp rate cache: {exc}")
 
     return {"message": f"Setting '{key}' deleted successfully"}

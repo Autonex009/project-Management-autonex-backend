@@ -47,7 +47,11 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/clusters", tags=["Clusters"])
 
 # Short-lived L1 cache for picker metadata (stores serialized JSON to guarantee copy isolation)
-_MEMBER_PICKER_CACHE = InMemoryTTLCache(ttl_seconds=30.0, max_size=16)
+_MEMBER_PICKER_CACHE = InMemoryTTLCache(
+    ttl_seconds=30.0,
+    max_size=16,
+    tables=("employees", "users", "allocations", "daily_sheets", "clusters", "cluster_members"),
+)
 
 
 def invalidate_member_picker_cache() -> None:
@@ -96,7 +100,7 @@ def _build_cluster_response(db: Session, cluster: Cluster) -> ClusterResponse:
 def create_cluster(
     payload: ClusterCreate,
     request: Request,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_assessment_admin),
 ):
     """Admin/HR only: Creates a brand-new static or dynamic smart cluster."""
@@ -174,7 +178,7 @@ def list_clusters(
             "'assessment' returns assessment + both. Omit to list every cluster."
         ),
     ),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_assessment_admin),
 ):
     """Admin/HR only: Lists clusters with active member counts and active assignment counts."""
@@ -219,7 +223,7 @@ def list_clusters(
 
 @router.get("/member-picker-options", response_model=ClusterPickerOptionsResponse)
 def get_cluster_member_picker_options(
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_assessment_admin),
 ):
     """
@@ -357,7 +361,7 @@ def get_cluster_member_picker_options(
 @router.get("/{cluster_id}", response_model=ClusterResponse)
 def get_cluster(
     cluster_id: int,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_assessment_admin),
 ):
     """Admin/HR only: Retrieves single cluster details."""
@@ -370,7 +374,7 @@ def get_cluster(
 @router.get("/{cluster_id}/members", response_model=List[ClusterMemberResponse])
 def list_cluster_members(
     cluster_id: int,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_assessment_admin),
 ):
     """Admin/HR only: Lists current roster members of a cluster."""
@@ -415,7 +419,7 @@ def update_cluster(
     cluster_id: int,
     payload: ClusterUpdate,
     request: Request,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_assessment_admin),
 ):
     """
@@ -539,7 +543,7 @@ def add_cluster_members(
     cluster_id: int,
     payload: ClusterMemberAdd,
     request: Request,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_assessment_admin),
 ):
     """Admin/HR only: Batch adds eligible employees to a static ('custom') cluster cleanly."""
@@ -596,7 +600,6 @@ def add_cluster_members(
     )
 
     db.commit()
-    invalidate_member_picker_cache()
 
     total_members = (
         db.query(func.count(ClusterMember.employee_id))
@@ -622,7 +625,7 @@ def delete_cluster_member(
     cluster_id: int,
     employee_id: int,
     request: Request,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_assessment_admin),
 ):
     """Admin/HR only: Removes a member from a static ('custom') cluster with deduplication."""
@@ -656,7 +659,6 @@ def delete_cluster_member(
     )
 
     db.commit()
-    invalidate_member_picker_cache()
     return {
         "detail": "Member removed successfully.",
         "cluster": _build_cluster_response(db, cluster),
@@ -668,7 +670,7 @@ def remove_cluster_members_bulk_endpoint(
     cluster_id: int,
     payload: ClusterMemberAdd,
     request: Request,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_assessment_admin),
 ):
     """Admin/HR only: Removes multiple members from a static ('custom') cluster in a single bulk operation."""
@@ -696,7 +698,6 @@ def remove_cluster_members_bulk_endpoint(
     )
 
     db.commit()
-    invalidate_member_picker_cache()
     return {
         "detail": f"Successfully removed {deleted_count} member(s).",
         "deleted_count": deleted_count,
@@ -708,7 +709,7 @@ def remove_cluster_members_bulk_endpoint(
 def delete_cluster(
     cluster_id: int,
     request: Request,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_assessment_admin),
 ):
     """Admin/HR only: Soft-archives a cluster and deactivates active assignments with deduplication."""
@@ -740,7 +741,7 @@ def restore_cluster(
     cluster_id: int,
     request: Request,
     payload: Optional[ClusterRestore] = Body(default=None),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_assessment_admin),
 ):
     """

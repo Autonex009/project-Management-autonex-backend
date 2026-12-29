@@ -196,7 +196,7 @@ def _get_cookie_settings():
 
 
 @router.post("/login", response_model=LoginResponse)
-def login(body: LoginRequest, db: Session = Depends(get_db)):
+def login(body: LoginRequest, db: Session = Depends(get_db, scope="function")):
     """Authenticate with email + password, returns JWT."""
     logger.info("[login] Attempt: email=%s portal=%s", body.email, body.portal)
 
@@ -381,7 +381,7 @@ def login(body: LoginRequest, db: Session = Depends(get_db)):
 
 
 @router.post("/forgot-password", response_model=MessageResponse)
-def forgot_password(body: ForgotPasswordRequest, request: Request, background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
+def forgot_password(body: ForgotPasswordRequest, request: Request, background_tasks: BackgroundTasks, db: Session = Depends(get_db, scope="function")):
     """
     Request a password reset link.
 
@@ -469,7 +469,7 @@ def forgot_password(body: ForgotPasswordRequest, request: Request, background_ta
 def reset_password(
     body: ResetPasswordRequest,
     token: str = Query(..., min_length=1),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
 ):
     """
     Reset password using a token from forgot-password.
@@ -536,15 +536,13 @@ def reset_password(
     db.add(user)
     db.commit()
 
-    from app.services.auth_service import invalidate_user_auth_cache
-    invalidate_user_auth_cache(user_id)
 
     logger.info("[reset-password] Password reset successful for user id=%s email=%s", user_id, user.email)
     return MessageResponse(message="Password reset successful. You can now sign in with your new password.")
 
 
 @router.post("/logout")
-def logout(request: Request, db: Session = Depends(get_db)):
+def logout(request: Request, db: Session = Depends(get_db, scope="function")):
     """Invalidate current tokens immediately on server and client."""
     # 1. Bump token_version in DB to instantly invalidate all active JWTs for this user
     access_token = request.cookies.get("access_token")
@@ -556,7 +554,7 @@ def logout(request: Request, db: Session = Depends(get_db)):
     if access_token:
         try:
             from jose import jwt
-            from app.services.auth_service import SECRET_KEY, ALGORITHM, invalidate_user_auth_cache
+            from app.services.auth_service import SECRET_KEY, ALGORITHM
             # Decode without verifying expiration so logout succeeds even if token just expired
             payload = jwt.decode(access_token, SECRET_KEY, algorithms=[ALGORITHM], options={"verify_exp": False})
             sub = payload.get("sub")
@@ -567,7 +565,6 @@ def logout(request: Request, db: Session = Depends(get_db)):
                     synchronize_session=False,
                 )
                 db.commit()
-                invalidate_user_auth_cache(user_id)
         except Exception as exc:
             logger.warning("[logout] Failed to bump token_version: %s", exc)
 
@@ -588,7 +585,7 @@ def logout(request: Request, db: Session = Depends(get_db)):
     return response
 
 @router.post("/refresh")
-def refresh_access_token(request: Request, db: Session = Depends(get_db)):
+def refresh_access_token(request: Request, db: Session = Depends(get_db, scope="function")):
     refresh_token = request.cookies.get("refresh_token")
     if not refresh_token:
         raise HTTPException(status_code=401, detail="Refresh token missing")
@@ -633,7 +630,7 @@ def refresh_access_token(request: Request, db: Session = Depends(get_db)):
 
 
 @router.get("/me", response_model=UserResponse)
-def get_me(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def get_me(user: User = Depends(get_current_user), db: Session = Depends(get_db, scope="function")):
     """Return the currently authenticated user profile."""
     return build_user_response(user, db)
 
@@ -657,7 +654,7 @@ def verify_token(request: Request):
 def change_password(
     body: ChangePasswordRequest,
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
 ):
     """
     Allow an authenticated user to change their password.
@@ -697,8 +694,6 @@ def change_password(
     db.commit()
     db.refresh(user)
 
-    from app.services.auth_service import invalidate_user_auth_cache
-    invalidate_user_auth_cache(user.id)
 
     logger.info("[change-password] User id=%s changed password successfully", user.id)
     return build_user_response(user, db)

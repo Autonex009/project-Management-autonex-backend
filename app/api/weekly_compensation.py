@@ -365,7 +365,7 @@ def list_weekly_compensation(
     search: Optional[str] = Query(None, description="Filter by employee or project name"),
     page: Optional[int] = Query(None, ge=1, description="Page number for server-side pagination"),
     page_size: Optional[int] = Query(None, ge=1, le=100, description="Items per page"),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "hr", "pm", "team_lead", "employee")),
 ):
     """List weekly compensation records for a month with eager preloading, filters, and summary aggregates."""
@@ -509,7 +509,7 @@ def export_weekly_compensation_excel(
     end_date: Optional[str] = Query(None, description="Filter by end date (YYYY-MM-DD)"),
     day_of_week: Optional[str] = Query(None, description="Filter by day of week ('sat', 'sun')"),
     search: Optional[str] = Query(None, description="Filter by employee or project name"),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "hr", "pm", "team_lead", "employee")),
 ):
     """Export filtered weekly compensation records as an Excel (.xlsx) matching the UI table format."""
@@ -632,7 +632,7 @@ def export_weekly_compensation_excel(
 @router.get("/{id}", response_model=WeeklyCompRecordResponse)
 def get_weekly_compensation_record(
     id: int,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     """Surgical single-row fetch for React Query Cache Surgery fallback (< 4ms)."""
@@ -651,7 +651,7 @@ def get_weekly_compensation_record(
 def adjust_final_time(
     id: int,
     body: AdjustTimeRequest,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "hr", "pm", "team_lead")),
 ):
     """Adjust payable final duration with a mandatory note. Returns updated row directly (Zero-Network Follow-Up)."""
@@ -714,7 +714,7 @@ def adjust_final_time(
 def override_payout(
     id: int,
     body: OverridePayoutRequest,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "hr", "pm", "team_lead")),
 ):
     """Override effective payout amount with mandatory note. Returns updated row directly."""
@@ -752,7 +752,7 @@ def override_payout(
 @router.post("/{id}/approve", response_model=WeeklyCompRecordResponse)
 def approve_record(
     id: int,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "hr", "pm", "team_lead")),
 ):
     """Approve a single weekend shift record. Returns updated row directly."""
@@ -782,7 +782,7 @@ def approve_record(
 @router.post("/{id}/reject", response_model=WeeklyCompRecordResponse)
 def reject_record(
     id: int,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "hr", "pm")),
 ):
     """Reject a weekend shift record. Returns updated row directly."""
@@ -812,7 +812,7 @@ def reject_record(
 @router.post("/bulk-approve", response_model=List[WeeklyCompRecordResponse])
 def bulk_approve_records(
     body: BulkApproveRequest,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "hr", "pm", "team_lead")),
 ):
     """Atomic bulk approval in a single SQL UPDATE. Eliminates client-side loop cascades (skills.md Law 1)."""

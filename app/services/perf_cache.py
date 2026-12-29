@@ -26,6 +26,11 @@ load_dotenv()
 logger = logging.getLogger(__name__)
 
 
+_PERF_TABLES = (
+    "perf_evaluations", "perf_project_params", "employees", "users", "daily_sheets", "allocations",
+)
+
+
 class DualTierCache:
     """Hierarchical Two-Tier Cache with Automatic Circuit Breaker & Fallback."""
 
@@ -34,9 +39,9 @@ class DualTierCache:
         self.l2_ttl = l2_ttl
         self.max_size = max_size
         self._l1: dict[str, tuple[float, Any]] = {}
-        self._ver_cache: dict[str, tuple[float, int]] = {}
         self._lock = threading.Lock()
 
+        self._last_connect_try = time.time()
         self.redis_client: Optional[redis.Redis] = None
         self._init_redis()
 
@@ -65,34 +70,12 @@ class DualTierCache:
         """Lazy reconnect accessor to ensure transient disconnections self-heal."""
         if self.redis_client is not None:
             return self.redis_client
-        return self._init_redis()
-
-    def get_period_version(self, period: str) -> int:
-        """Fetch atomic namespace version for this monthly cycle. Cached in RAM for 5s for sub-microsecond lookups."""
-        now = time.time()
+        # Cooldown: without it every request during an outage waits out a connect timeout.
         with self._lock:
-            if period in self._ver_cache:
-                ts, ver = self._ver_cache[period]
-                if now - ts < 5.0:
-                    return ver
-
-        client = self._get_redis()
-        if not client:
-            return 1
-        try:
-            val = client.get(f"perf_ver:{period}")
-            if val is None:
-                # Set initial version to 1 atomically if key does not exist yet
-                client.set(f"perf_ver:{period}", 1, nx=True)
-                ver = 1
-            else:
-                ver = int(val)
-            with self._lock:
-                self._ver_cache[period] = (now, ver)
-            return ver
-        except Exception as e:
-            logger.debug("DualTierCache: Failed to read period version from Redis: %s", e)
-            return 1
+            if time.time() - self._last_connect_try < 15.0:
+                return None
+            self._last_connect_try = time.time()
+        return self._init_redis()
 
     def make_key(self, period: str, user_id: int, filters: dict, page: int, limit: int) -> str:
         """Generate collision-proof, versioned cache key incorporating filter hashes."""
@@ -100,8 +83,11 @@ class DualTierCache:
         clean_filters = {k: str(v) for k, v in filters.items() if v is not None}
         filter_str = json.dumps(clean_filters, sort_keys=True)
         filter_hash = hashlib.md5(filter_str.encode("utf-8")).hexdigest()[:8]
-        ver = self.get_period_version(period)
-        return f"perf:v{ver}:{period}:u_{user_id}:{filter_hash}:p_{page}:l_{limit}"
+        from app.services.cache_sync import token
+
+        # The rows embed names, designations and project details, so a change to any of
+        # those tables must miss too, not only an edit to an evaluation.
+        return f"perf:v{token(*_PERF_TABLES)}:{period}:u_{user_id}:{filter_hash}:p_{page}:l_{limit}"
 
     def get(self, key: str) -> Tuple[Optional[dict], str]:
         """Read pipeline: L1 (RAM) -> L2 (Redis) -> Cache Miss."""
@@ -158,27 +144,6 @@ class DualTierCache:
                 client.set(key, json.dumps(value), ex=ttl)
             except Exception as e:
                 logger.debug("DualTierCache: L2 write fallback: %s", e)
-
-    def invalidate_period(self, period: str):
-        """Atomic O(1) Cache Invalidation on review submit/edit/delete.
-        Increments the namespace version in Redis so all worker processes and replicas
-        immediately miss their old cached keys without running dangerous KEYS scans.
-        """
-        # 1. Purge local L1 RAM keys and version cache for this period
-        with self._lock:
-            self._ver_cache.pop(period, None)
-            to_del = [k for k in self._l1 if f":{period}:" in k]
-            for k in to_del:
-                self._l1.pop(k, None)
-
-        # 2. Increment period version in Redis atomically (0.001 ms)
-        client = self._get_redis()
-        if client:
-            try:
-                client.incr(f"perf_ver:{period}")
-                logger.info("DualTierCache: Advanced period version for '%s' in Redis.", period)
-            except Exception as e:
-                logger.debug("DualTierCache: Redis version incr fallback: %s", e)
 
 
 # Global singleton instance for performance evaluations and review views

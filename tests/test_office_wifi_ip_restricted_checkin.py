@@ -3,7 +3,7 @@ import ipaddress
 import pytest
 from starlette.requests import Request
 from app.utils.client_ip import get_client_ip, parse_ip_whitelist, is_ip_allowed
-from app.api.checkins import get_cached_checkin_ip_policy, invalidate_checkin_ip_cache, _checkin_ip_cache
+from app.api.checkins import get_cached_checkin_ip_policy, _checkin_ip_cache
 from app.db.database import engine
 from app.models.company_settings import CompanySetting
 
@@ -115,10 +115,14 @@ def test_is_ip_allowed_matching():
     assert is_ip_allowed("invalid.ip.str", networks) is False
 
 
-def test_ram_cache_invalidation():
-    invalidate_checkin_ip_cache()
-    assert _checkin_ip_cache["expiry"] == 0.0
-    assert _checkin_ip_cache["version"] == 0
+def test_database_failure_is_not_remembered_as_an_open_policy():
+    class Down:
+        def query(self, *_):
+            raise RuntimeError("database unavailable")
+
+    _checkin_ip_cache.invalidate()
+    assert get_cached_checkin_ip_policy(Down()) == ((), True)
+    assert _checkin_ip_cache.size() == 0
 
 
 def test_cache_immutability():
@@ -134,7 +138,7 @@ def test_concurrent_cache_access():
     """Test 20 threads simultaneously hitting get_cached_checkin_ip_policy (Thundering Herd test)."""
     import concurrent.futures
 
-    invalidate_checkin_ip_cache()
+    _checkin_ip_cache.invalidate()
     results = []
 
     def _worker():

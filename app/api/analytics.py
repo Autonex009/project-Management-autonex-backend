@@ -7,16 +7,25 @@ Metrics:
 - active annotator (a day) = user with an annotator role whose summed seconds that day > 3600
 - avg_hours_per_annotator = platform_hours / count(distinct active annotators)
 """
+import copy
+import time
 from collections import defaultdict
 from datetime import date, datetime, timedelta
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
-from sqlalchemy import func
-from sqlalchemy.orm import Session
+from sqlalchemy import func, or_
+from sqlalchemy.orm import Session, load_only
 
 from app.db.database import get_db
 from app.services.auth_service import require_role, get_current_user
+from app.services.project_cache import (
+    InMemoryTTLCache,
+    fetch_l1_l2_single_flight,
+    get_redis_client,
+)
+from app.services.cache_sync import token as cache_token
+from app.services.view_cache import cached_get
 from app.models.project import DailySheet
 from app.models.parent_project import MainProject
 from app.models.sub_project import SubProject
@@ -30,8 +39,19 @@ from app.models.wfh import WFHRequest
 
 router = APIRouter(prefix="/api/analytics", tags=["Analytics"], dependencies=[Depends(require_role("admin", "pm", "hr"))])
 
+# What decides which projects a caller may see.
+_SCOPE_TABLES = ("daily_sheets", "allocations", "employees", "main_projects", "sub_projects")
+_ENCORD_TABLES = ("encord_daily_time_spent", "encord_daily_activity")
+_ANALYTICS_TABLES = _ENCORD_TABLES + _SCOPE_TABLES
+_DASHBOARD_TABLES = _SCOPE_TABLES + ("leaves", "wfh_requests")
+
+_analytics_scope_cache = InMemoryTTLCache(ttl_seconds=60.0, max_size=500, tables=_SCOPE_TABLES)
+_dashboard_kpis_cache = InMemoryTTLCache(ttl_seconds=20.0, max_size=500)  # key carries the table versions
+_autonex_cache = InMemoryTTLCache(ttl_seconds=60.0, max_size=500)         # ditto
+_leaderboard_l1_cache = InMemoryTTLCache(ttl_seconds=120.0, max_size=200)  # ditto
+
 @router.get("/pm/{pm_id}/team-summary")
-def get_pm_team_summary(pm_id: int, db: Session = Depends(get_db)):
+def get_pm_team_summary(pm_id: int, db: Session = Depends(get_db, scope="function")):
     """
     Returns a slimmed-down list of employees allocated to any project managed by this PM.
     Replaces the fat /api/allocations and /api/employees payloads for the PM dashboard.
@@ -71,7 +91,7 @@ def get_pm_team_summary(pm_id: int, db: Session = Depends(get_db)):
 def get_dashboard_kpis(
     request: Request,
     response: Response,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user)
 ):
     from app.models.employee import Employee
@@ -87,14 +107,11 @@ def get_dashboard_kpis(
     today = today_ist()
     allowed_ids = _get_pm_associated_sub_project_ids(db, current_user)
 
-    # === SMART PREFLIGHT ETAG CHECK (< 1-2ms) ===
-    # Check max updated_at across Leave, WFHRequest, and active Employee count
-    leave_meta = db.query(func.max(Leave.updated_at), func.count(Leave.id)).first()
-    wfh_meta = db.query(func.max(WFHRequest.updated_at), func.count(WFHRequest.id)).first()
-    emp_meta = db.query(func.count(Employee.id)).filter(Employee.status != "archived").scalar() or 0
-    role_scope = f"{current_user.id}:{','.join(map(str, allowed_ids)) if allowed_ids else 'all'}"
-
-    etag_raw = f"{role_scope}:{today}:{leave_meta}:{wfh_meta}:{emp_meta}"
+    # The ETag is built from table versions, so any committed change to the underlying data
+    # yields a new one and an unchanged dashboard costs no queries. The minute bucket bounds
+    # how long an edit made outside the app (e.g. in the SQL console) can stay hidden.
+    role_scope = f"{current_user.id}:{','.join(map(str, sorted(allowed_ids))) if allowed_ids else ('none' if allowed_ids is not None else 'all')}"
+    etag_raw = f"{role_scope}:{today}:{cache_token(*_DASHBOARD_TABLES)}:{int(time.time() // 60)}"
     current_etag = f'"{hashlib.md5(etag_raw.encode()).hexdigest()}"'
 
     if request.headers.get("if-none-match") == current_etag:
@@ -102,6 +119,23 @@ def get_dashboard_kpis(
 
     response.headers["ETag"] = current_etag
     response.headers["Cache-Control"] = "no-cache"
+
+    cached_kpis = _dashboard_kpis_cache.get(current_etag)
+    if cached_kpis is not None:
+        return copy.deepcopy(cached_kpis)
+
+    redis_client = get_redis_client()
+    redis_kpis_key = f"cache:dashboard_kpis:{current_etag}"
+    if redis_client:
+        try:
+            import json
+            raw = redis_client.get(redis_kpis_key)
+            if raw is not None:
+                parsed = json.loads(raw)
+                _dashboard_kpis_cache.set(current_etag, copy.deepcopy(parsed))
+                return parsed
+        except Exception:
+            pass
     
     pm_emp_ids = None
     if allowed_ids is not None:
@@ -121,17 +155,18 @@ def get_dashboard_kpis(
     allocated_employee_ids = db.query(Allocation.employee_id).filter(Allocation.is_active == True).distinct().all()
     allocated_employee_ids = [r[0] for r in allocated_employee_ids]
 
-    on_leave_today_query = db.query(Leave.employee_id).join(Employee, Leave.employee_id == Employee.id).filter(
+    on_leave_today_people_query = db.query(Leave.employee_id, Employee.name).join(Employee, Leave.employee_id == Employee.id).filter(
         Employee.status != "archived",
         Leave.start_date <= today,
         Leave.end_date >= today,
         Leave.status != "rejected"
     ).distinct()
     if pm_emp_ids is not None:
-        on_leave_today_query = on_leave_today_query.filter(Leave.employee_id.in_(pm_emp_ids))
-    on_leave_ids = [r[0] for r in on_leave_today_query.all()]
+        on_leave_today_people_query = on_leave_today_people_query.filter(Leave.employee_id.in_(pm_emp_ids))
+    on_leave_today_result = on_leave_today_people_query.all()
+    on_leave_ids = [r[0] for r in on_leave_today_result]
 
-    idle_query = db.query(Employee).filter(
+    idle_query = db.query(Employee.id).filter(
         Employee.status != "archived",
         Employee.id.notin_(allocated_employee_ids),
         Employee.id.notin_(on_leave_ids) if on_leave_ids else True
@@ -160,15 +195,6 @@ def get_dashboard_kpis(
     leave_stats = leave_query.group_by(Leave.status).all()
     leave_dict = dict(leave_stats)
     
-    on_leave_today_people_query = db.query(Leave.employee_id, Employee.name).join(Employee, Leave.employee_id == Employee.id).filter(
-        Employee.status != "archived",
-        Leave.start_date <= today,
-        Leave.end_date >= today,
-        Leave.status != "rejected"
-    ).distinct()
-    if pm_emp_ids is not None:
-        on_leave_today_people_query = on_leave_today_people_query.filter(Leave.employee_id.in_(pm_emp_ids))
-    on_leave_today_result = on_leave_today_people_query.all()
     on_leave_today_count = len(on_leave_ids)
     on_leave_today_people = [{"id": r[0], "name": r[1]} for r in on_leave_today_result]
 
@@ -253,7 +279,7 @@ def get_dashboard_kpis(
     org_list = [{"label": k, "value": v} for k, v in sorted(by_organisation.items(), key=lambda x: x[1], reverse=True)]
     vendor_list = [{"label": k, "value": v} for k, v in sorted(by_vendor.items(), key=lambda x: x[1], reverse=True)]
 
-    return {
+    payload = {
         "employees": {
             "total": sum(emp_dict.values()),
             "active": max(0, sum(emp_dict.values()) - on_leave_today_count - idle_count),
@@ -283,6 +309,14 @@ def get_dashboard_kpis(
             "pending_list": pending_wfh_list
         }
     }
+    _dashboard_kpis_cache.set(current_etag, copy.deepcopy(payload))
+    if redis_client:
+        try:
+            import json
+            redis_client.set(redis_kpis_key, json.dumps(payload), ex=120)
+        except Exception:
+            pass
+    return payload
 
 # Self-service router: any authenticated user, but every endpoint here is strictly
 # scoped to the caller's OWN Encord activity (resolved from their employee record).
@@ -311,50 +345,61 @@ def _get_pm_associated_sub_project_ids(db: Session, current_user: User) -> Optio
     if current_user.role in ("admin", "hr"):
         return None
 
+    cache_key = (current_user.id, current_user.role, current_user.employee_id)
+    cached = _analytics_scope_cache.get(cache_key)
+    if cached is not None:
+        return set(cached)
+
     emp_id = current_user.employee_id
     if not emp_id and current_user.email:
-        emp = db.query(Employee).filter(Employee.email == current_user.email).first()
+        emp = db.query(Employee.id).filter(Employee.email == current_user.email).first()
         if emp:
-            emp_id = emp.id
+            emp_id = emp[0]
 
     if not emp_id:
         return set()
 
-    # 1. Main projects managed by this PM
-    all_parents = db.query(MainProject).all()
+    # 1. Main projects managed by this PM (column-projected)
+    all_parents = db.query(
+        MainProject.id, MainProject.program_manager_id, MainProject.program_manager_ids
+    ).all()
     managed_parent_ids = set()
-    for mp in all_parents:
-        pm_ids = set(mp.program_manager_ids or [])
-        if mp.program_manager_id:
-            pm_ids.add(mp.program_manager_id)
+    for mp_id, pm_id_val, pm_ids_val in all_parents:
+        pm_ids = set(pm_ids_val or [])
+        if pm_id_val:
+            pm_ids.add(pm_id_val)
         if emp_id in pm_ids:
-            managed_parent_ids.add(mp.id)
+            managed_parent_ids.add(mp_id)
 
     # 2. Allocations for this PM
     allocated_sub_ids = {
-        a.sub_project_id for a in db.query(Allocation.sub_project_id).filter(Allocation.employee_id == emp_id).all()
-        if a.sub_project_id
+        a[0] for a in db.query(Allocation.sub_project_id).filter(Allocation.employee_id == emp_id).all()
+        if a[0]
     }
 
-    # 3. SubProject (intermediate level) pm_id
-    sub_projects = db.query(SubProject).filter(SubProject.pm_id == emp_id).all()
-    sub_project_intermediate_ids = {sp.id for sp in sub_projects}
+    # 3. SubProject (intermediate level) pm_id (column-projected)
+    sub_project_intermediate_ids = {
+        sp[0] for sp in db.query(SubProject.id).filter(SubProject.pm_id == emp_id).all()
+    }
 
-    # 4. Filter DailySheet rows
-    daily_sheets = db.query(DailySheet).all()
+    # 4. Filter DailySheet rows (column-projected)
+    daily_sheets = db.query(
+        DailySheet.id, DailySheet.assigned_employee_ids, DailySheet.sub_project_id, DailySheet.main_project_id
+    ).all()
     allowed_ids = set()
-    for ds in daily_sheets:
-        project_pms = list(ds.assigned_employee_ids or [])
+    for ds_id, assigned_ids, sp_id, mp_id in daily_sheets:
+        project_pms = list(assigned_ids or [])
         directly_assigned = emp_id in project_pms
-        directly_allocated = ds.id in allocated_sub_ids
-        intermediate_match = ds.sub_project_id in sub_project_intermediate_ids if ds.sub_project_id else False
+        directly_allocated = ds_id in allocated_sub_ids
+        intermediate_match = sp_id in sub_project_intermediate_ids if sp_id else False
 
         has_project_pm = len(project_pms) > 0
-        org_fallback = (not has_project_pm) and bool(ds.main_project_id) and (ds.main_project_id in managed_parent_ids)
+        org_fallback = (not has_project_pm) and bool(mp_id) and (mp_id in managed_parent_ids)
 
         if directly_assigned or directly_allocated or intermediate_match or org_fallback:
-            allowed_ids.add(ds.id)
+            allowed_ids.add(ds_id)
 
+    _analytics_scope_cache.set(cache_key, frozenset(allowed_ids))
     return allowed_ids
 
 
@@ -382,6 +427,14 @@ def is_autonex_email(email: str | None) -> bool:
 
     # strictly allow ONLY theta vendor
     return e.endswith("_theta@encord.ai")
+
+
+def _maybe_autonex(column):
+    """SQL prefilter for is_autonex_email: may let extra rows through, never drops one.
+
+    Keeps other vendors' rows out of the transfer; callers still apply is_autonex_email.
+    """
+    return column.ilike("%theta@encord.ai%")
 
 
 # Annotator / reviewer HEAD-COUNTS are classified by the Encord workflow stage the
@@ -546,7 +599,7 @@ def project_analytics(
     sub_project_id: int,
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     allowed_ids = _get_pm_associated_sub_project_ids(db, current_user)
@@ -725,24 +778,56 @@ def project_analytics(
     }
 
 
-@router.get("/summary")
+@cached_get(router, "/summary")
 def summary(
     fields: Optional[str] = Query(None, description="Comma-separated list of fields to return"),
     range: Optional[str] = None,
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
+    return fetch_l1_l2_single_flight(
+        cache_key=(
+            f"cache:encord_summary:{current_user.id}:{current_user.role}:{date.today()}:"
+            f"{range or ''}:{date_from or ''}:{date_to or ''}:{fields or ''}"
+        ),
+        l1_cache=_autonex_cache,
+        fetch_fn=lambda: _build_summary(db, current_user, range, date_from, date_to, fields),
+        l1_ttl=60.0,
+        l2_ttl=300,
+        tables=_ANALYTICS_TABLES,
+    )
+
+
+def _build_summary(
+    db: Session,
+    current_user: User,
+    range_key: Optional[str],
+    date_from: Optional[str],
+    date_to: Optional[str],
+    fields: Optional[str],
+) -> list[dict]:
     latest = db.query(func.max(EncordDailyTimeSpent.metric_date)).scalar()
     today = latest or date.today()
     # Window follows the dashboard range toggle (1|7|30 days|custom). Falls back to
     # month-to-date when no range is given, preserving the old default.
-    start, end = _range_dates(range, today, date_from, date_to) if range else (_month_start(today), today)
-
+    start, end = (
+        _range_dates(range_key, today, date_from, date_to) if range_key else (_month_start(today), today)
+    )
     allowed_ids = _get_pm_associated_sub_project_ids(db, current_user)
     query = (
         db.query(DailySheet)
+        .options(
+            load_only(
+                DailySheet.id,
+                DailySheet.name,
+                DailySheet.client,
+                DailySheet.project_status,
+                DailySheet.encord_project_hash,
+                DailySheet.sentiment,
+            )
+        )
         .filter(DailySheet.encord_project_hash.isnot(None))
         .filter(DailySheet.encord_project_hash != "")
     )
@@ -772,22 +857,60 @@ def summary(
         out.sort(key=lambda p: p["autonex_platform_hours"], reverse=True)
         return out
 
-    out = []
+    # One query for every visible project's rows, with the same visibility rule as
+    # _rows_for: a row counts if its user is allocated to that project or is Theta.
+    allocated: dict[int, set[str]] = defaultdict(set)
+    for project_id, encord_id in (
+        db.query(Allocation.sub_project_id, Employee.encord_id)
+        .join(Employee, Allocation.employee_id == Employee.id)
+        .filter(
+            Allocation.sub_project_id.in_([sp.id for sp in projects]),
+            Allocation.is_active == True,
+            Employee.encord_id.isnot(None),
+        )
+    ):
+        if encord_id:
+            allocated[project_id].add(_norm_encord(encord_id))
+    all_allocated = sorted(set().union(*allocated.values())) if allocated else []
+
+    visible = EncordDailyTimeSpent.user_email.ilike("%_theta@encord.ai")
+    is_theta = visible.label("is_theta")
+    if all_allocated:
+        visible = or_(visible, _sql_norm_encord(EncordDailyTimeSpent.user_email).in_(all_allocated))
+    rows_by_hash: dict[str, list] = defaultdict(list)
+    for r in db.query(
+        EncordDailyTimeSpent.encord_project_hash,
+        EncordDailyTimeSpent.metric_date,
+        EncordDailyTimeSpent.user_email,
+        EncordDailyTimeSpent.workflow_stage,
+        EncordDailyTimeSpent.project_user_role,
+        EncordDailyTimeSpent.time_spent_seconds,
+        is_theta,
+    ).filter(
+        EncordDailyTimeSpent.metric_date >= start,
+        EncordDailyTimeSpent.metric_date <= end,
+        EncordDailyTimeSpent.encord_project_hash.in_({sp.encord_project_hash for sp in projects}),
+        visible,
+    ):
+        rows_by_hash[r.encord_project_hash].append(r)
+
+    # Pre-compute per-project metrics & collect all emails for ONE _names_for call
+    per_project_data = []
+    all_ax_emails: set[str] = set()
     for sp in projects:
-        rows = _rows_for(db, sp, start, end)
+        on_project = allocated.get(sp.id, ())
+        rows = [
+            r for r in rows_by_hash.get(sp.encord_project_hash, ())
+            if r.is_theta or _norm_encord(r.user_email) in on_project
+        ]
         total_seconds = 0
         du_seconds: dict = defaultdict(int)
         du_role: dict = {}
         people = set()
-        # Autonex-only (billing) accumulators. Active annotator/reviewer is decided
-        # by the workflow STAGE worked in: a (day, user) counts toward annotators if
-        # its annotation-stage seconds that day exceed the threshold, toward reviewers
-        # likewise for review stages. Someone who both annotates and reviews counts in
-        # both (two independent head-counts, never summed).
         ax_total = 0
         ax_people = set()
-        ax_ann_day: dict = defaultdict(int)   # (date, user) -> annotator-role secs
-        ax_rev_day: dict = defaultdict(int)   # (date, user) -> reviewer-role secs
+        ax_ann_day: dict = defaultdict(int)
+        ax_rev_day: dict = defaultdict(int)
         for r in rows:
             secs = r.time_spent_seconds or 0
             total_seconds += secs
@@ -809,15 +932,17 @@ def summary(
         }
         ax_annotators = {u for (d, u), s in ax_ann_day.items() if s > ACTIVE_THRESHOLD_SECONDS}
         ax_reviewers = {u for (d, u), s in ax_rev_day.items() if s > ACTIVE_THRESHOLD_SECONDS}
-        # Mutually exclusive buckets so the columns sum cleanly: a person is either
-        # annotation-only, review-only, or both. (Sum = everyone who did >1h of stage
-        # work; ax_people may be larger — it also counts sub-threshold / other stages.)
+        all_ax_emails.update(ax_annotators | ax_reviewers)
+        per_project_data.append((sp, total_seconds, active_users, people, ax_total, ax_people, ax_annotators, ax_reviewers))
+
+    names_map = _names_for(db, all_ax_emails)
+    disp = lambda emails: sorted(names_map.get(e, e) for e in emails)
+
+    out = []
+    for sp, total_seconds, active_users, people, ax_total, ax_people, ax_annotators, ax_reviewers in per_project_data:
         ax_both = ax_annotators & ax_reviewers
         ax_ann_only = ax_annotators - ax_reviewers
         ax_rev_only = ax_reviewers - ax_annotators
-        # Resolve Encord emails -> employee display names (falls back to the email).
-        names_map = _names_for(db, ax_annotators | ax_reviewers)
-        disp = lambda emails: sorted(names_map.get(e, e) for e in emails)
         item = {
             "project_id": sp.id,
             "name": sp.name,
@@ -853,14 +978,29 @@ def _autonex_kpis(db: Session, *, start: date, end: date, project_hash: str | No
 
     If project_hash is given, scope to that Encord project; otherwise global.
     """
-    time_q = db.query(EncordDailyTimeSpent).filter(
+    time_q = db.query(
+        EncordDailyTimeSpent.metric_date,
+        EncordDailyTimeSpent.user_email,
+        EncordDailyTimeSpent.workflow_stage,
+        func.sum(EncordDailyTimeSpent.time_spent_seconds).label("time_spent_seconds"),
+    ).filter(
         EncordDailyTimeSpent.metric_date >= start,
         EncordDailyTimeSpent.metric_date <= end,
+        _maybe_autonex(EncordDailyTimeSpent.user_email),
+    ).group_by(
+        EncordDailyTimeSpent.metric_date,
+        EncordDailyTimeSpent.user_email,
+        EncordDailyTimeSpent.workflow_stage,
     )
-    act_q = db.query(EncordDailyActivity).filter(
+    act_q = db.query(
+        EncordDailyActivity.user_email,
+        func.sum(EncordDailyActivity.tasks_submitted).label("tasks_submitted"),
+        func.sum(EncordDailyActivity.labels_created).label("labels_created"),
+    ).filter(
         EncordDailyActivity.metric_date >= start,
         EncordDailyActivity.metric_date <= end,
-    )
+        _maybe_autonex(EncordDailyActivity.user_email),
+    ).group_by(EncordDailyActivity.user_email)
     if project_hash:
         time_q = time_q.filter(EncordDailyTimeSpent.encord_project_hash == project_hash)
         act_q = act_q.filter(EncordDailyActivity.encord_project_hash == project_hash)
@@ -950,7 +1090,7 @@ def autonex_project_kpis(
     range: Optional[str] = None,
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     """6 Autonex-only KPIs + daily time graph for one project, over the given range."""
@@ -970,114 +1110,157 @@ def autonex_project_kpis(
     return result
 
 
-@router.get("/autonex/kpis")
+@cached_get(router, "/autonex/kpis")
 def autonex_global_kpis(
     range: Optional[str] = None,
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     """6 Autonex-only KPIs + daily time graph across ALL mapped projects, over the range."""
-    latest = db.query(func.max(EncordDailyTimeSpent.metric_date)).scalar()
-    today = latest or date.today()
-    start, end = _range_dates(range, today, date_from, date_to) if range else (_month_start(today), today)
-    allowed_ids = _get_pm_associated_sub_project_ids(db, current_user)
-    allowed_hashes = None
-    if allowed_ids is not None:
-        hashes = [
-            h[0] for h in db.query(DailySheet.encord_project_hash).filter(DailySheet.id.in_(allowed_ids)).all() if h[0]
-        ]
-        allowed_hashes = set(hashes)
-    return _autonex_kpis(db, start=start, end=end, project_hash=None, allowed_hashes=allowed_hashes)
+    cache_key = (
+        f"cache:autonex_kpis:{current_user.id}:{current_user.role}:{date.today()}:"
+        f"{range or ''}:{date_from or ''}:{date_to or ''}"
+    )
+
+    def _compute():
+        latest = db.query(func.max(EncordDailyTimeSpent.metric_date)).scalar()
+        today = latest or date.today()
+        start, end = _range_dates(range, today, date_from, date_to) if range else (_month_start(today), today)
+        allowed_ids = _get_pm_associated_sub_project_ids(db, current_user)
+        allowed_hashes = None
+        if allowed_ids is not None:
+            hashes = [
+                h[0] for h in db.query(DailySheet.encord_project_hash).filter(DailySheet.id.in_(allowed_ids)).all() if h[0]
+            ]
+            allowed_hashes = set(hashes)
+        return _autonex_kpis(db, start=start, end=end, project_hash=None, allowed_hashes=allowed_hashes)
+
+    return fetch_l1_l2_single_flight(
+        cache_key=cache_key,
+        l1_cache=_autonex_cache,
+        fetch_fn=_compute,
+        l1_ttl=60.0,
+        l2_ttl=300,
+        tables=_ANALYTICS_TABLES,
+    )
 
 
-@router.get("/autonex/overview")
+@cached_get(router, "/autonex/overview")
 def autonex_overview(
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     """Dashboard: most active Autonex user and most active project (by time), this month."""
-    latest = db.query(func.max(EncordDailyTimeSpent.metric_date)).scalar()
-    today = latest or date.today()
-    start = _month_start(today)
+    cache_key = f"cache:autonex_overview:{current_user.id}:{current_user.role}:{date.today()}"
 
-    allowed_ids = _get_pm_associated_sub_project_ids(db, current_user)
-    allowed_hashes = None
-    if allowed_ids is not None:
-        hashes = [
-            h[0] for h in db.query(DailySheet.encord_project_hash).filter(DailySheet.id.in_(allowed_ids)).all() if h[0]
-        ]
-        allowed_hashes = set(hashes)
+    def _compute():
+        latest = db.query(func.max(EncordDailyTimeSpent.metric_date)).scalar()
+        today = latest or date.today()
+        start = _month_start(today)
 
-    rows = db.query(EncordDailyTimeSpent).filter(
-        EncordDailyTimeSpent.metric_date >= start,
-        EncordDailyTimeSpent.metric_date <= today,
-    ).all()
+        allowed_ids = _get_pm_associated_sub_project_ids(db, current_user)
+        allowed_hashes = None
+        if allowed_ids is not None:
+            hashes = [
+                h[0] for h in db.query(DailySheet.encord_project_hash).filter(DailySheet.id.in_(allowed_ids)).all() if h[0]
+            ]
+            allowed_hashes = set(hashes)
 
-    user_seconds: dict = defaultdict(int)
-    project_seconds: dict = defaultdict(int)
-    ann_day: dict = defaultdict(int)   # (date, user) -> annotator-role secs that day
-    rev_day: dict = defaultdict(int)   # (date, user) -> reviewer-role secs that day
-    for r in rows:
-        if not is_autonex_email(r.user_email):
-            continue
-        if allowed_hashes is not None and r.encord_project_hash not in allowed_hashes:
-            continue
-        secs = r.time_spent_seconds or 0
-        user_seconds[r.user_email] += secs
-        project_seconds[r.encord_project_hash] += secs
-        key = (r.metric_date, r.user_email)
-        if _is_annotation_stage(r.workflow_stage):
-            ann_day[key] += secs
-        if _is_review_stage(r.workflow_stage):
-            rev_day[key] += secs
+        rows = db.query(
+            EncordDailyTimeSpent.metric_date,
+            EncordDailyTimeSpent.user_email,
+            EncordDailyTimeSpent.workflow_stage,
+            func.sum(EncordDailyTimeSpent.time_spent_seconds),
+            EncordDailyTimeSpent.encord_project_hash,
+        ).filter(
+            EncordDailyTimeSpent.metric_date >= start,
+            EncordDailyTimeSpent.metric_date <= today,
+            _maybe_autonex(EncordDailyTimeSpent.user_email),
+        ).group_by(
+            EncordDailyTimeSpent.metric_date,
+            EncordDailyTimeSpent.user_email,
+            EncordDailyTimeSpent.workflow_stage,
+            EncordDailyTimeSpent.encord_project_hash,
+        ).all()
 
-    # Distinct people, deduped across every project. Active = >1h of annotation- (or
-    # review-) stage work on at least one day. Someone who does both counts in both.
-    active_annotators = {u for (d, u), s in ann_day.items() if s > ACTIVE_THRESHOLD_SECONDS}
-    active_reviewers = {u for (d, u), s in rev_day.items() if s > ACTIVE_THRESHOLD_SECONDS}
+        user_seconds: dict = defaultdict(int)
+        project_seconds: dict = defaultdict(int)
+        ann_day: dict = defaultdict(int)   # (date, user) -> annotator-role secs that day
+        rev_day: dict = defaultdict(int)   # (date, user) -> reviewer-role secs that day
+        for metric_date, user_email, workflow_stage, time_spent_seconds, project_hash in rows:
+            if not is_autonex_email(user_email):
+                continue
+            if allowed_hashes is not None and project_hash not in allowed_hashes:
+                continue
+            secs = time_spent_seconds or 0
+            user_seconds[user_email] += secs
+            project_seconds[project_hash] += secs
+            key = (metric_date, user_email)
+            if _is_annotation_stage(workflow_stage):
+                ann_day[key] += secs
+            if _is_review_stage(workflow_stage):
+                rev_day[key] += secs
 
-    name_by_email = _names_for(db, user_seconds.keys())
-    
-    # [NEW] Fetch employee_id to allow direct dashboard navigation
-    emails = {e for e in user_seconds.keys() if e}
-    id_by_email = {}
-    if emails:
-        emp_rows = db.query(Employee.encord_id, Employee.id).filter(_encord_id_matches(emails)).all()
-        id_by_norm = {_norm_encord(enc): eid for enc, eid in emp_rows if enc}
-        id_by_email = {e: id_by_norm.get(_norm_encord(e)) for e in emails}
+        active_annotators = {u for (d, u), s in ann_day.items() if s > ACTIVE_THRESHOLD_SECONDS}
+        active_reviewers = {u for (d, u), s in rev_day.items() if s > ACTIVE_THRESHOLD_SECONDS}
 
-    top_users = [
-        {
-            "user_email": u, 
-            "employee_name": name_by_email.get(u), 
-            "employee_id": id_by_email.get(u), 
-            "hours": _hours(s)
+        emails = {e for e in user_seconds.keys() if e}
+        name_by_email = {}
+        id_by_email = {}
+        if emails:
+            emp_rows = db.query(Employee.encord_id, Employee.id, Employee.name).filter(_encord_id_matches(emails)).all()
+            by_norm = {_norm_encord(enc): (eid, name) for enc, eid, name in emp_rows if enc}
+            for e in emails:
+                hit = by_norm.get(_norm_encord(e))
+                if hit:
+                    id_by_email[e] = hit[0]
+                    if hit[1]:
+                        name_by_email[e] = hit[1]
+
+        top_users = [
+            {
+                "user_email": u, 
+                "employee_name": name_by_email.get(u), 
+                "employee_id": id_by_email.get(u), 
+                "hours": _hours(s)
+            }
+            for u, s in sorted(user_seconds.items(), key=lambda kv: kv[1], reverse=True)
+        ][:5]
+
+        hashes = [h for h in project_seconds.keys() if h]
+        projects = (
+            db.query(DailySheet.id, DailySheet.name, DailySheet.encord_project_hash)
+            .filter(DailySheet.encord_project_hash.in_(hashes))
+            .all()
+        ) if hashes else []
+        name_by_hash = {h: name for _, name, h in projects}
+        id_by_hash = {h: pid for pid, _, h in projects}
+        top_projects = [
+            {"encord_project_hash": h, "project_id": id_by_hash.get(h), "name": name_by_hash.get(h, "Unmapped project"), "hours": _hours(s)}
+            for h, s in sorted(project_seconds.items(), key=lambda kv: kv[1], reverse=True)
+            if h
+        ][:5]
+
+        return {
+            "range": {"from": start.isoformat(), "to": today.isoformat()},
+            "autonex_total_hours": _hours(sum(user_seconds.values())),
+            "active_annotators": len(active_annotators),
+            "active_reviewers": len(active_reviewers),
+            "autonex_people": len(user_seconds),
+            "top_users": top_users,
+            "top_projects": top_projects,
         }
-        for u, s in sorted(user_seconds.items(), key=lambda kv: kv[1], reverse=True)
-    ][:5]
 
-    # Map project hash -> project name.
-    hashes = [h for h in project_seconds.keys() if h]
-    projects = db.query(DailySheet).filter(DailySheet.encord_project_hash.in_(hashes)).all() if hashes else []
-    name_by_hash = {p.encord_project_hash: p.name for p in projects}
-    id_by_hash = {p.encord_project_hash: p.id for p in projects}
-    top_projects = [
-        {"encord_project_hash": h, "project_id": id_by_hash.get(h), "name": name_by_hash.get(h, "Unmapped project"), "hours": _hours(s)}
-        for h, s in sorted(project_seconds.items(), key=lambda kv: kv[1], reverse=True)
-        if h
-    ][:5]
-
-    return {
-        "range": {"from": start.isoformat(), "to": today.isoformat()},
-        "autonex_total_hours": _hours(sum(user_seconds.values())),
-        "active_annotators": len(active_annotators),
-        "active_reviewers": len(active_reviewers),
-        "autonex_people": len(user_seconds),
-        "top_users": top_users,
-        "top_projects": top_projects,
-    }
+    return fetch_l1_l2_single_flight(
+        cache_key=cache_key,
+        l1_cache=_autonex_cache,
+        fetch_fn=_compute,
+        l1_ttl=60.0,
+        l2_ttl=300,
+        tables=_ANALYTICS_TABLES,
+    )
 
 
 def _resolve_employee(db: Session, current_user: User) -> Employee | None:
@@ -1090,14 +1273,14 @@ def _resolve_employee(db: Session, current_user: User) -> Employee | None:
     return emp
 
 
-@me_router.get("/me/encord-activity")
+@cached_get(me_router, "/me/encord-activity")
 def my_encord_activity(
     days: int = 7,
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
     sub_project_id: Optional[int] = None,
     employee_id: Optional[int] = None,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     """The signed-in user's OWN Encord platform hours per day (last `days` days or date range).
@@ -1114,7 +1297,12 @@ def my_encord_activity(
     days = max(1, min(int(days or 7), 90))
 
     if employee_id and current_user.role in ("admin", "pm", "hr", "team_lead"):
-        emp = db.query(Employee).filter(Employee.id == employee_id).first()
+        emp = (
+            db.query(Employee)
+            .options(load_only(Employee.id, Employee.encord_id))
+            .filter(Employee.id == employee_id)
+            .first()
+        )
     else:
         emp = _resolve_employee(db, current_user)
     encord_id = (emp.encord_id or "").strip() if emp else ""
@@ -1144,49 +1332,73 @@ def my_encord_activity(
 
     # Optional project scoping for team baseline.
     # Prefer the Encord hash (rows are keyed by hash); fall back to the sub_project_id.
-    sp = db.query(DailySheet).filter(DailySheet.id == sub_project_id).first() if sub_project_id else None
+    sp = (
+        db.query(DailySheet)
+        .options(load_only(DailySheet.id, DailySheet.name, DailySheet.encord_project_hash))
+        .filter(DailySheet.id == sub_project_id)
+        .first()
+    ) if sub_project_id else None
     project_hash = sp.encord_project_hash if sp else None
 
-    # 1. Employee's OWN hours across all projects in the date range.
-    # An employee's personal daily working hours should always reflect all Encord work they completed.
+    # 1. Employee's OWN hours across all projects in the date range (column-projected).
     norm_encord_id = _norm_encord(encord_id)
-    my_rows = db.query(EncordDailyTimeSpent).filter(
+    my_rows = db.query(
+        EncordDailyTimeSpent.metric_date,
+        EncordDailyTimeSpent.time_spent_seconds,
+    ).filter(
         EncordDailyTimeSpent.metric_date >= start,
         EncordDailyTimeSpent.metric_date <= end,
         func.trim(func.lower(EncordDailyTimeSpent.user_email)) == norm_encord_id,
     ).all()
 
     mine_by_day: dict[date, int] = defaultdict(int)
-    for r in my_rows:
-        mine_by_day[r.metric_date] += int(r.time_spent_seconds or 0)
+    for metric_date, secs in my_rows:
+        mine_by_day[metric_date] += int(secs or 0)
 
-    # 2. Team average: scoped to the sub-project if available, otherwise company-wide autonex.
-    team_base = db.query(EncordDailyTimeSpent).filter(
-        EncordDailyTimeSpent.metric_date >= start,
-        EncordDailyTimeSpent.metric_date <= end,
+    # 2. Team average (column-projected + L1 cached 60s).
+    team_cache_key = (
+        "team_avg", start.isoformat(), end.isoformat(), sp.id if sp else None, project_hash,
+        cache_token("encord_daily_time_spent"),
     )
-    if sp is not None:
-        team_base = team_base.filter(
-            EncordDailyTimeSpent.encord_project_hash == project_hash
-        ) if project_hash else team_base.filter(EncordDailyTimeSpent.sub_project_id == sp.id)
+    cached_team = _autonex_cache.get(team_cache_key)
+    if cached_team is not None:
+        team_avg_by_day = cached_team
+    else:
+        team_base = db.query(
+            EncordDailyTimeSpent.metric_date,
+            EncordDailyTimeSpent.user_email,
+            func.sum(EncordDailyTimeSpent.time_spent_seconds),
+        ).filter(
+            EncordDailyTimeSpent.metric_date >= start,
+            EncordDailyTimeSpent.metric_date <= end,
+            _maybe_autonex(EncordDailyTimeSpent.user_email),
+        ).group_by(EncordDailyTimeSpent.metric_date, EncordDailyTimeSpent.user_email)
+        if sp is not None:
+            team_base = team_base.filter(
+                EncordDailyTimeSpent.encord_project_hash == project_hash
+            ) if project_hash else team_base.filter(EncordDailyTimeSpent.sub_project_id == sp.id)
 
-    team_rows = team_base.all()
-    team_secs_by_day: dict[date, int] = defaultdict(int)
-    team_users_by_day: dict[date, set] = defaultdict(set)
-    for r in team_rows:
-        if is_autonex_email(r.user_email):
-            team_secs_by_day[r.metric_date] += int(r.time_spent_seconds or 0)
-            team_users_by_day[r.metric_date].add(r.user_email)
+        team_rows = team_base.all()
+        team_secs_by_day: dict[date, int] = defaultdict(int)
+        team_users_by_day: dict[date, set] = defaultdict(set)
+        for metric_date, user_email, secs in team_rows:
+            if is_autonex_email(user_email):
+                team_secs_by_day[metric_date] += int(secs or 0)
+                team_users_by_day[metric_date].add(user_email)
+        team_avg_by_day = {
+            d: _hours(team_secs_by_day[d] / len(team_users_by_day[d]))
+            for d in team_users_by_day
+            if team_users_by_day[d]
+        }
+        _autonex_cache.set(team_cache_key, team_avg_by_day)
 
     daily = []
     for i in range(days):
         d = start + timedelta(days=i)
-        team_n = len(team_users_by_day.get(d, ()))
-        team_avg = _hours(team_secs_by_day.get(d, 0) / team_n) if team_n else 0.0
         daily.append({
             "date": d.isoformat(),
             "employee_hours": _hours(mine_by_day.get(d, 0)),
-            "team_avg_hours": team_avg,
+            "team_avg_hours": team_avg_by_day.get(d, 0.0),
         })
 
     return {
@@ -1199,55 +1411,75 @@ def my_encord_activity(
         "daily": daily,
     }
 
-@me_router.get("/leaderboard")
+@cached_get(me_router, "/leaderboard")
 def get_leaderboard(
     range: Optional[str] = "month",
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     """Admin leaderboard: rank Autonex team members by platform hours over preset windows or custom dates."""
+    start, end = _leaderboard_window(range, date_from, date_to)
+    # The same board for everyone, so one computation serves all callers.
+    return fetch_l1_l2_single_flight(
+        cache_key=f"cache:leaderboard:{start}:{end}",
+        l1_cache=_leaderboard_l1_cache,
+        fetch_fn=lambda: _build_leaderboard(db, start, end),
+        l1_ttl=120.0,
+        l2_ttl=600,
+        tables=_ENCORD_TABLES + ("employees", "daily_sheets"),
+    )
+
+
+def _leaderboard_window(range_key: Optional[str], date_from=None, date_to=None) -> tuple[date, date]:
     today = date.today()
-    if range == "custom" and date_from:
-        start = _parse_date(date_from, _month_start(today))
-        end = _parse_date(date_to, today)
-    elif range == "day":
+    if range_key == "custom" and date_from:
+        return _parse_date(date_from, _month_start(today)), _parse_date(date_to, today)
+    if range_key == "day":
         yesterday = today - timedelta(days=1)
-        start = yesterday
-        end = yesterday
-    elif range == "week":
-        start = today - timedelta(days=6)
-        end = today
-    elif range in ("year", "overall"):
-        start = date(today.year, 1, 1)
-        end = today
-    else:  # "month" or default
-        start = _month_start(today)
-        end = today
+        return yesterday, yesterday
+    if range_key == "week":
+        return today - timedelta(days=6), today
+    if range_key in ("year", "overall"):
+        return date(today.year, 1, 1), today
+    return _month_start(today), today  # "month" or default
 
-    # Redis Cache Check
-    import json
-    from app.services.project_cache import get_redis_client
-    cache_key = f"cache:leaderboard:{range}:{start.isoformat()}:{end.isoformat()}"
-    redis_client = get_redis_client()
-    if redis_client:
-        try:
-            cached_data = redis_client.get(cache_key)
-            if cached_data:
-                return json.loads(cached_data)
-        except Exception:
-            pass
 
-    time_rows = db.query(EncordDailyTimeSpent).filter(
+def _by_time_spent(seconds_by_user: dict) -> list[tuple[str, int]]:
+    """Ranking order. Ties break on email so a rank never flickers between requests, and
+    so the leaderboard and my-ranks always agree."""
+    return sorted(seconds_by_user.items(), key=lambda kv: (-kv[1], kv[0]))
+
+
+def _build_leaderboard(db: Session, start: date, end: date) -> dict:
+    # Summed in Postgres: a year is ~230k rows but only a few thousand groups.
+    time_rows = db.query(
+        EncordDailyTimeSpent.user_email,
+        EncordDailyTimeSpent.workflow_stage,
+        EncordDailyTimeSpent.sub_project_id,
+        EncordDailyTimeSpent.encord_project_hash,
+        func.sum(EncordDailyTimeSpent.time_spent_seconds).label("time_spent_seconds"),
+    ).filter(
         EncordDailyTimeSpent.metric_date >= start,
         EncordDailyTimeSpent.metric_date <= end,
+        _maybe_autonex(EncordDailyTimeSpent.user_email),
+    ).group_by(
+        EncordDailyTimeSpent.user_email,
+        EncordDailyTimeSpent.workflow_stage,
+        EncordDailyTimeSpent.sub_project_id,
+        EncordDailyTimeSpent.encord_project_hash,
     ).all()
 
-    act_rows = db.query(EncordDailyActivity).filter(
+    act_rows = db.query(
+        EncordDailyActivity.user_email,
+        func.sum(EncordDailyActivity.tasks_submitted).label("tasks_submitted"),
+        func.sum(EncordDailyActivity.labels_created).label("labels_created"),
+    ).filter(
         EncordDailyActivity.metric_date >= start,
         EncordDailyActivity.metric_date <= end,
-    ).all()
+        _maybe_autonex(EncordDailyActivity.user_email),
+    ).group_by(EncordDailyActivity.user_email).all()
 
     user_seconds: dict = defaultdict(int)
     annotation_seconds: dict = defaultdict(int)
@@ -1323,7 +1555,7 @@ def get_leaderboard(
             emp_map.setdefault(_norm_encord(email), info)
 
     leaderboard = []
-    sorted_users = sorted(user_seconds.items(), key=lambda kv: kv[1], reverse=True)
+    sorted_users = _by_time_spent(user_seconds)
     for rank, (u, secs) in enumerate(sorted_users, 1):
         hrs = _hours(secs)
         ann_hrs = _hours(annotation_seconds[u])
@@ -1377,18 +1609,12 @@ def get_leaderboard(
         "leaderboard": leaderboard,
     }
 
-    if redis_client:
-        try:
-            redis_client.set(cache_key, json.dumps(result), ex=600)  # 10 Minutes TTL
-        except Exception:
-            pass
-
     return result
 
 
-@me_router.get("/my-ranks")
+@cached_get(me_router, "/my-ranks")
 def get_my_ranks(
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     """Ultra-lightweight endpoint returning only the logged-in user's daily, weekly, and monthly ranks."""
@@ -1400,21 +1626,37 @@ def get_my_ranks(
 
     my_id = (emp.encord_id or "").strip().lower() if emp and emp.encord_id else (current_user.email or "").strip().lower()
 
-    def _extract_rank(lb):
-        if not lb or not my_id:
-            return None
-        for item in lb.get("leaderboard", []):
-            if (item.get("user_email") or "").strip().lower() == my_id:
-                return item.get("rank")
-        return None
+    def rank(range_key: str) -> Optional[int]:
+        return _rank_by_email(db, *_leaderboard_window(range_key)).get(my_id) if my_id else None
 
-    # Leverages the Redis-cached get_leaderboard calls (sub-millisecond when cached)
-    day_board = get_leaderboard(range="day", db=db, current_user=current_user)
-    week_board = get_leaderboard(range="week", db=db, current_user=current_user)
-    month_board = get_leaderboard(range="month", db=db, current_user=current_user)
+    return {"daily_rank": rank("day"), "weekly_rank": rank("week"), "monthly_rank": rank("month")}
 
-    return {
-        "daily_rank": _extract_rank(day_board),
-        "weekly_rank": _extract_rank(week_board),
-        "monthly_rank": _extract_rank(month_board),
-    }
+
+def _rank_by_email(db: Session, start: date, end: date) -> dict[str, int]:
+    """Leaderboard position of every Autonex user, without building the board itself."""
+
+    def compute() -> dict[str, int]:
+        totals = {
+            email: int(seconds or 0)
+            for email, seconds in db.query(
+                EncordDailyTimeSpent.user_email, func.sum(EncordDailyTimeSpent.time_spent_seconds)
+            ).filter(
+                EncordDailyTimeSpent.metric_date >= start,
+                EncordDailyTimeSpent.metric_date <= end,
+                _maybe_autonex(EncordDailyTimeSpent.user_email),
+            ).group_by(EncordDailyTimeSpent.user_email)
+            if is_autonex_email(email)
+        }
+        ranks: dict[str, int] = {}
+        for position, (email, _) in enumerate(_by_time_spent(totals), 1):
+            ranks.setdefault(email.strip().lower(), position)
+        return ranks
+
+    return fetch_l1_l2_single_flight(
+        cache_key=f"cache:leaderboard_ranks:{start}:{end}",
+        l1_cache=_leaderboard_l1_cache,
+        fetch_fn=compute,
+        l1_ttl=120.0,
+        l2_ttl=600,
+        tables=("encord_daily_time_spent",),
+    )

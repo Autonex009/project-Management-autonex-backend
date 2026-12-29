@@ -48,13 +48,13 @@ class WifiNetworkResponse(BaseModel):
 # ── Endpoints ────────────────────────────────────────────────────────
 
 @router.get("", response_model=List[WifiNetworkResponse])
-def list_wifi_networks(db: Session = Depends(get_db)):
+def list_wifi_networks(db: Session = Depends(get_db, scope="function")):
     """Return all WiFi networks."""
     return db.query(WifiNetwork).order_by(WifiNetwork.id).all()
 
 
 @router.get("/{wifi_id}", response_model=WifiNetworkResponse)
-def get_wifi_network(wifi_id: int, db: Session = Depends(get_db)):
+def get_wifi_network(wifi_id: int, db: Session = Depends(get_db, scope="function")):
     """Return a single WiFi network by ID."""
     wifi = db.query(WifiNetwork).filter(WifiNetwork.id == wifi_id).first()
     if not wifi:
@@ -66,7 +66,7 @@ def get_wifi_network(wifi_id: int, db: Session = Depends(get_db)):
 def create_wifi_network(
     payload: WifiNetworkCreate,
     http_request: Request,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin")),
 ):
     """Add a new WiFi network (admin-only)."""
@@ -105,7 +105,7 @@ def update_wifi_network(
     wifi_id: int,
     payload: WifiNetworkUpdate,
     http_request: Request,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin")),
 ):
     """Update an existing WiFi network (admin-only)."""
@@ -153,7 +153,7 @@ def update_wifi_network(
 def delete_wifi_network(
     wifi_id: int,
     http_request: Request,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin")),
 ):
     """Delete a WiFi network (admin-only)."""

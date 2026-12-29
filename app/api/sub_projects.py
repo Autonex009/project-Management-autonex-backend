@@ -73,7 +73,7 @@ class SubProjectResponse(BaseModel):
 def create_sub_project(
     payload: SubProjectCreate,
     http_request: Request,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "pm")),
 ):
     """Create a new sub-project under a main project."""
@@ -117,7 +117,7 @@ def create_sub_project(
 @router.get("", response_model=list[SubProjectResponse])
 def list_sub_projects(
     main_project_id: Optional[int] = None,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
 ):
     """List all sub-projects, optionally filtered by main project."""
     query = db.query(SubProject)
@@ -127,7 +127,7 @@ def list_sub_projects(
 
 
 @router.get("/{sub_project_id}", response_model=SubProjectResponse)
-def get_sub_project(sub_project_id: int, db: Session = Depends(get_db)):
+def get_sub_project(sub_project_id: int, db: Session = Depends(get_db, scope="function")):
     sp = db.query(SubProject).filter(SubProject.id == sub_project_id).first()
     if not sp:
         raise HTTPException(status_code=404, detail="Sub-project not found")
@@ -139,7 +139,7 @@ def update_sub_project(
     sub_project_id: int,
     payload: SubProjectUpdate,
     http_request: Request,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "pm")),
 ):
     sp = db.query(SubProject).filter(SubProject.id == sub_project_id).first()
@@ -180,7 +180,7 @@ def update_sub_project(
 def delete_sub_project(
     sub_project_id: int,
     http_request: Request,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "pm")),
 ):
     sp = db.query(SubProject).filter(SubProject.id == sub_project_id).first()
