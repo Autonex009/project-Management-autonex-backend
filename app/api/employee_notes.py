@@ -63,7 +63,7 @@ def _enrich_note(db: Session, note: EmployeeNote) -> dict:
 def create_employee_note(
     payload: EmployeeNoteCreate,
     http_request: Request,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "pm", "hr", "team_lead")),
 ):
     if payload.type not in ALLOWED_TYPES:
@@ -128,7 +128,7 @@ def list_employee_notes(
     employee_id: Optional[int] = None,
     type: Optional[str] = Query(None, alias="type"),
     status: Optional[str] = None,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     query = db.query(EmployeeNote)
@@ -160,7 +160,7 @@ def list_notes_by_employee(
     employee_id: int,
     type: Optional[str] = Query(None, alias="type"),
     status: Optional[str] = None,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     employee = db.query(Employee).filter(Employee.id == employee_id).first()
@@ -186,7 +186,7 @@ def list_notes_by_employee(
 @router.get("/{note_id}", response_model=dict)
 def get_employee_note(
     note_id: int,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     note = db.query(EmployeeNote).filter(EmployeeNote.id == note_id).first()
@@ -202,7 +202,7 @@ def update_employee_note(
     note_id: int,
     payload: EmployeeNoteUpdate,
     http_request: Request,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "pm", "hr", "team_lead")),
 ):
     note = db.query(EmployeeNote).filter(EmployeeNote.id == note_id).first()
@@ -265,7 +265,7 @@ def resolve_employee_note(
     note_id: int,
     payload: EmployeeNoteResolve,
     http_request: Request,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "pm", "hr", "team_lead")),
 ):
     note = db.query(EmployeeNote).filter(EmployeeNote.id == note_id).first()
@@ -316,7 +316,7 @@ def resolve_employee_note(
 def delete_employee_note(
     note_id: int,
     http_request: Request,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "pm", "hr", "team_lead")),
 ):
     note = db.query(EmployeeNote).filter(EmployeeNote.id == note_id).first()

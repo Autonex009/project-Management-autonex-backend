@@ -38,7 +38,7 @@ class NotificationResponse(BaseModel):
 
 @router.get("/unread-summary")
 def get_unread_summary(
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     """Return the unread count and the 5 most recent notifications for the bell dropdown."""
@@ -68,7 +68,7 @@ def get_unread_summary(
 @router.get("", response_model=List[NotificationResponse])
 def get_notifications(
     user_id: Optional[int] = Query(default=None, deprecated=True),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     """Return the caller's own 50 most recent notifications."""
@@ -85,7 +85,7 @@ def get_notifications(
 def mark_read(
     notification_id: int,
     user_id: Optional[int] = Query(default=None, deprecated=True),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     """Mark one of the caller's own notifications as read."""
@@ -105,7 +105,7 @@ def mark_read(
 @router.patch("/read-all")
 def mark_all_read(
     user_id: Optional[int] = Query(default=None, deprecated=True),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     """Mark all of the caller's own unread notifications as read."""
@@ -120,7 +120,7 @@ def mark_all_read(
 @router.delete("/clear-read")
 def clear_read_notifications(
     user_id: Optional[int] = Query(default=None, deprecated=True),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     """Delete the caller's own already-read notifications."""

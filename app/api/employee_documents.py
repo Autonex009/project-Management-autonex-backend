@@ -103,7 +103,7 @@ def _get_employee_or_404(employee_id: int, db: Session) -> Employee:
 def list_employee_documents(
     employee_id: int,
     include_inactive: bool = Query(False),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     """List all documents for an employee (active versions only by default)."""
@@ -141,7 +141,7 @@ async def upload_employee_document(
     employee_id: int,
     doc_type: str = Form(...),
     file: UploadFile = File(...),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     """Manually upload a PDF document for an employee."""
@@ -234,7 +234,7 @@ async def upload_employee_document(
 def download_employee_document(
     employee_id: int,
     doc_id: int,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     """Return a time-limited signed URL to download a document."""
@@ -279,7 +279,7 @@ def download_employee_document(
 def delete_employee_document(
     employee_id: int,
     doc_id: int,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     """Soft-delete (deactivate) a document. HR-only."""
@@ -330,7 +330,7 @@ def delete_employee_document(
 @router.get("/{employee_id}/documents/summary")
 def employee_document_summary(
     employee_id: int,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     """Return a compact completeness summary for the employee (for the table badge)."""
@@ -364,7 +364,7 @@ def employee_document_summary(
 def generate_employee_document(
     employee_id: int,
     payload: GenerateDocumentRequest,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     """Auto-generate a PDF document from a template for the given employee."""
@@ -418,7 +418,7 @@ def generate_employee_document(
 def employee_document_history(
     employee_id: int,
     doc_type: str,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     """Return all versions (active and inactive) of a single doc type for an employee.
@@ -490,7 +490,7 @@ def _bg_bulk_generate_docs(employee_id: int, user_id: int):
 def bulk_generate_employee_documents(
     employee_id: int,
     background_tasks: BackgroundTasks,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     """Queue bulk document generation to a background task."""

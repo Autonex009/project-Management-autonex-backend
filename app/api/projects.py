@@ -587,7 +587,7 @@ def create_project(
     payload: ProjectCreate,
     http_request: Request,
     background_tasks: BackgroundTasks,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     data = normalize_project_payload(payload.model_dump(), db)
@@ -1097,7 +1097,7 @@ def get_projects_dropdown(
 
 # ✅ LIST PROJECTS
 @router.get("", response_model=list[dict])
-def list_projects(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+def list_projects(db: Session = Depends(get_db, scope="function"), current_user: User = Depends(get_current_user)):
     auth_ids = None
     if current_user.role in ("pm", "team_lead") and not project_scope.has_full_access(current_user):
         auth_ids = project_scope.get_authorized_project_ids(db, current_user)
@@ -1326,7 +1326,7 @@ def export_projects_excel(
     team_lead_id: str | None = None,
     recommendation: str | None = None,
     main_project_id: int | None = None,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     """Export filtered projects to Excel (.xlsx) matching the Projects cards."""
@@ -1442,7 +1442,7 @@ def list_projects_paginated(
     team_lead_id: str | None = None,
     recommendation: str | None = None,
     main_project_id: int | None = None,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user)
 ):
     filtered = _get_filtered_enriched_projects(
@@ -1488,7 +1488,7 @@ def list_projects_paginated(
 # ✅ PROJECT KPI
 @router.get("/kpi", response_model=dict)
 def get_projects_kpi(
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user)
 ):
     filtered = _get_filtered_enriched_projects(db, current_user)
@@ -1562,7 +1562,7 @@ def get_projects_kpi(
 @router.get("/{project_id}", response_model=ProjectResponse)
 def get_project(
     project_id: int,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     project = db.query(Project).filter(Project.id == project_id).first()
@@ -1581,7 +1581,7 @@ def update_project(
     payload: ProjectUpdate,
     http_request: Request,
     background_tasks: BackgroundTasks,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     project = db.query(Project).filter(Project.id == project_id).first()
@@ -1969,7 +1969,7 @@ def update_project(
 def delete_project(
     project_id: int,
     http_request: Request,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin")),
 ):
     project = db.query(Project).filter(Project.id == project_id).first()

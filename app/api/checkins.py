@@ -526,7 +526,7 @@ def _resolve_scoped_emp_ids_cached(db: Session, user: User) -> Optional[set[int]
 @router.get("/pulse/overview", response_model=CheckInPulseOverviewResponse)
 def get_checkin_pulse_overview(
     target_date: Optional[str] = None,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "hr", "pm", "team_lead")),
 ):
     t_date = None
@@ -543,7 +543,7 @@ def get_checkin_pulse_overview(
 @router.get("/pulse/timing", response_model=CheckInPulseTimingResponse)
 def get_checkin_pulse_timing(
     target_date: Optional[str] = None,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "hr", "pm", "team_lead")),
 ):
     t_date = None
@@ -560,7 +560,7 @@ def get_checkin_pulse_timing(
 @router.get("/pulse/attention", response_model=CheckInPulseAttentionResponse)
 def get_checkin_pulse_attention(
     target_date: Optional[str] = None,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "hr", "pm", "team_lead")),
 ):
     t_date = None
@@ -578,7 +578,7 @@ def get_checkin_pulse_attention(
 def nudge_unaccounted_employee(
     payload: NudgeRequest,
     background_tasks: BackgroundTasks,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "hr", "pm", "team_lead")),
 ):
     """
@@ -667,7 +667,7 @@ def nudge_unaccounted_employee(
 @router.get("/today", response_model=TodayCheckInStatus)
 def get_today_status(
     response: Response,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
@@ -876,7 +876,7 @@ def submit_checkin(
     payload: CheckInCreate,
     http_request: Request,
     background_tasks: BackgroundTasks,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     employee_id = _require_employee(current_user)
@@ -1015,7 +1015,7 @@ def submit_checkin(
 @router.post("/checkout", response_model=CheckInResponse)
 def submit_checkout(
     payload: CheckOutUpdate,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     employee_id = _require_employee(current_user)
@@ -1081,7 +1081,7 @@ def get_team_today(
     time_to: str = None,           
     sentiment: str = "",
     pm_confirmation: str = "",
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("pm", "team_lead")),
 ):
     import time
@@ -1237,7 +1237,7 @@ class ConfirmRequest(BaseModel):
 @router.post("/team/confirm", response_model=ConfirmResult)
 def confirm_team_today(
     req: ConfirmRequest = None,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("pm", "team_lead")),
 ):
     today = _get_ist_today()
@@ -1413,7 +1413,7 @@ def export_admin_checkins_excel(
     time_to: str = None,
     sentiment: str = "",
     pm_confirmation: str = "",
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "hr")),
 ):
     """Export filtered admin check-in roster to Excel (.xlsx) matching Today's Roster."""
@@ -1506,7 +1506,7 @@ def get_admin_checkins_paginated(
     time_to: str = None,            
     sentiment: str = "",
     pm_confirmation: str = "",
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "hr")),
 ):
     today = _get_ist_today()
@@ -1972,7 +1972,7 @@ def get_team_matrix(
     page: int = 1,
     limit: int = 50,
     search: str = "",
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("pm", "team_lead")),
 ):
     scoped_project_ids = _get_scoped_project_ids(db, current_user)
@@ -2003,7 +2003,7 @@ def get_admin_matrix(
     page: int = 1,
     limit: int = 50,
     search: str = "",
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "hr")),
 ):
     return _get_matrix_data(db, month_year, None, page=page, limit=limit, search=search)
@@ -2017,7 +2017,7 @@ def get_admin_sentiment_analytics(
     date_range: Optional[str] = "today",
     project_id: Optional[str] = None,
     work_mode: Optional[str] = None,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "hr", "pm", "team_lead")),
 ):
     """

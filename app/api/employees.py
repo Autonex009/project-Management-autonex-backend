@@ -115,7 +115,7 @@ router = APIRouter(
 def get_employees_slim(
     status: Optional[str] = None,
     team_only: bool = False,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     """Ultra-lightweight endpoint for dropdowns."""
@@ -142,7 +142,7 @@ def get_employees_slim(
 @router.get("/{employee_id}/active-projects")
 def get_employee_active_projects(
     employee_id: int,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     """Fetches the active projects a specific employee (Team Lead or PM) leads or manages.
@@ -355,7 +355,7 @@ def check_employee_access(employee: Employee, current_user: User):
 def create_employee(
     payload: EmployeeCreate,
     http_request: Request,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "pm")),
 ):
     # Enforce unique physical identity check
@@ -485,7 +485,7 @@ def list_employees(
         description="Substring match on name, email or Encord ID (case-insensitive).",
     ),
     team_only: bool = False,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user)
 ):
     query = db.query(Employee)
@@ -958,7 +958,7 @@ def export_employees_excel(
     office_floor: Optional[str] = None,
     col_work_model: Optional[str] = None,
     team_only: bool = False,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     """Export filtered employees to Excel (.xlsx) matching the Employees table."""
@@ -1071,7 +1071,7 @@ def list_employees_paginated(
     office_floor: Optional[str] = None,
     col_work_model: Optional[str] = None,
     team_only: bool = False,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user)
 ):
     query, on_leave_ids = _build_filtered_employees_query(
@@ -1105,17 +1105,17 @@ def list_employees_paginated(
 
 
 @router.get("/status/active", response_model=list[EmployeeResponse], dependencies=[Depends(require_role("admin", "pm"))])
-def get_active_employees(db: Session = Depends(get_db)):
+def get_active_employees(db: Session = Depends(get_db, scope="function")):
     return db.query(Employee).filter(Employee.status == "active").all()
 
 
 @router.get("/status/inactive", response_model=list[EmployeeResponse], dependencies=[Depends(require_role("admin", "pm"))])
-def get_inactive_employees(db: Session = Depends(get_db)):
+def get_inactive_employees(db: Session = Depends(get_db, scope="function")):
     return db.query(Employee).filter(Employee.status == "inactive").all()
 
 
 @router.get("/status/idle", response_model=list[EmployeeResponse], dependencies=[Depends(require_role("admin", "pm"))])
-def get_idle_employees(db: Session = Depends(get_db)):
+def get_idle_employees(db: Session = Depends(get_db, scope="function")):
     allocated_employee_ids = db.query(Allocation.employee_id).filter(Allocation.is_active == True).distinct()
     return db.query(Employee).filter(
         Employee.status == "active",
@@ -1124,7 +1124,7 @@ def get_idle_employees(db: Session = Depends(get_db)):
 
 # ✅ GET EMPLOYEE STATS
 @router.get("/stats", dependencies=[Depends(require_role("admin", "pm"))])
-def employee_stats(db: Session = Depends(get_db)):
+def employee_stats(db: Session = Depends(get_db, scope="function")):
     by_designation = db.query(Employee.designation, func.count(Employee.id)).filter(Employee.status != "archived").group_by(Employee.designation).all()
     by_type = db.query(Employee.employee_type, func.count(Employee.id)).filter(Employee.status != "archived").group_by(Employee.employee_type).all()
     by_type_active = db.query(Employee.employee_type, func.count(Employee.id)).filter(Employee.status == "active").group_by(Employee.employee_type).all()
@@ -1173,7 +1173,7 @@ def employee_stats(db: Session = Depends(get_db)):
 # ✅ GET EMPLOYEE BY ID
 @router.get("/team-kpi", response_model=dict, dependencies=[Depends(require_role("pm", "team_lead"))])
 def get_team_kpis(
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user)
 ):
     from app.models.allocation import Allocation
@@ -1257,7 +1257,7 @@ def get_team_kpis(
 
 @router.get("/team-data", response_model=dict, dependencies=[Depends(require_role("pm", "team_lead"))])
 def get_team_data(
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user)
 ):
     from app.models.allocation import Allocation
@@ -1352,7 +1352,7 @@ def get_team_data(
 @router.get("/{employee_id}", response_model=EmployeeResponse)
 def get_employee(
     employee_id: int,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user)
 ):
     from app.services.project_cache import employee_profile_l1_cache
@@ -1379,7 +1379,7 @@ def update_employee(
     payload: EmployeeUpdate,
     http_request: Request,
     background_tasks: BackgroundTasks,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user)
 ):
     employee = db.query(Employee).filter(Employee.id == employee_id).first()
@@ -1612,7 +1612,7 @@ class RequestEmailChangeBody(BaseModel):
 def request_employee_email_change(
     employee_id: int,
     body: RequestEmailChangeBody,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     employee = db.query(Employee).filter(Employee.id == employee_id).first()
@@ -1671,7 +1671,7 @@ def verify_employee_email_change(
     employee_id: int,
     body: VerifyEmailChangeBody,
     http_request: Request,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     employee = db.query(Employee).filter(Employee.id == employee_id).first()
@@ -1758,7 +1758,7 @@ def convert_to_fulltime(
     employee_id: int,
     http_request: Request,
     body: ConvertToFulltimeBody = ConvertToFulltimeBody(),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "pm")),
 ):
     """Promote an intern to a full-time employee WITHOUT creating a new record.
@@ -1901,7 +1901,7 @@ def convert_to_fulltime(
 def delete_employee(
     employee_id: int,
     http_request: Request,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "pm")),
 ):
     employee = db.query(Employee).filter(Employee.id == employee_id).first()
@@ -2002,7 +2002,7 @@ def delete_employee(
 def restore_employee(
     employee_id: int,
     http_request: Request,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "pm")),
 ):
     employee = db.query(Employee).filter(Employee.id == employee_id).first()
@@ -2066,7 +2066,7 @@ def restore_employee(
 
 # ✅ EMPLOYEE AVAILABILITY (±30 days)
 @router.get("/{employee_id}/availability", dependencies=[Depends(require_role("admin", "pm"))])
-def get_employee_availability(employee_id: int, db: Session = Depends(get_db)):
+def get_employee_availability(employee_id: int, db: Session = Depends(get_db, scope="function")):
     employee = db.query(Employee).filter(Employee.id == employee_id).first()
     if not employee:
         raise HTTPException(status_code=404, detail="Employee not found")
@@ -2175,7 +2175,7 @@ def get_employee_availability(employee_id: int, db: Session = Depends(get_db)):
 
 # ✅ SLACK DM DEEP-LINK (resolve/cache the employee's Slack user id on demand)
 @router.get("/{employee_id}/slack-link", dependencies=[Depends(require_role("admin", "pm"))])
-def get_employee_slack_link(employee_id: int, db: Session = Depends(get_db)):
+def get_employee_slack_link(employee_id: int, db: Session = Depends(get_db, scope="function")):
     """Return a browser deep-link that opens a Slack DM with the employee.
 
     The Slack user id is resolved (and cached) on demand from the employee's
@@ -2208,7 +2208,7 @@ async def upload_employee_avatar(
     employee_id: int,
     request: Request,
     file: UploadFile = File(...),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user)
 ):
     """Upload a profile picture for an employee and store its public URL."""
@@ -2302,7 +2302,7 @@ async def upload_employee_avatar(
 def set_employee_avatar_from_slack(
     employee_id: int,
     request: Request,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user)
 ):
     """Fetch the employee's Slack profile photo and store it as their avatar."""
@@ -2356,7 +2356,7 @@ def set_employee_avatar_from_slack(
 @router.delete("/{employee_id}/avatar", response_model=EmployeeResponse)
 def delete_employee_avatar(
     employee_id: int,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user)
 ):
     """Remove an employee's profile picture."""
@@ -2391,7 +2391,7 @@ async def trigger_encord_sync(
     employee_id: int,
     payload: SyncPayload,
     request: Request,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "pm"))
 ):
     from app.models.encord_analytics import EncordSyncLog
@@ -2488,7 +2488,7 @@ async def check_sync_status(
 @router.get("/{employee_id}/encord-sync-logs")
 def get_sync_logs(
     employee_id: int,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "pm"))
 ):
     from app.models.encord_analytics import EncordSyncLog

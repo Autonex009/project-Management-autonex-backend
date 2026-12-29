@@ -291,7 +291,7 @@ def _require_admin_or_hr(current_user: User) -> None:
 @router.post("/assign", status_code=status.HTTP_201_CREATED)
 def assign_candidate(
     payload: PipelineAssignRequest,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     """PM/HR assigns a candidate to a project and buddy. Creates a pipeline record and auto-allocates to training."""
@@ -378,7 +378,7 @@ def assign_candidate(
 @router.post("/bulk-assign", status_code=status.HTTP_201_CREATED)
 def bulk_assign_candidates(
     payload: PipelineBulkAssignRequest,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     """PM/HR assigns multiple candidates to a project and buddy in a single transaction."""
@@ -464,7 +464,7 @@ def bulk_assign_candidates(
 
 @router.post("/confirm")
 def confirm_onboarding(
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     """Candidate accepts the assignment. Starts the 5-day clock."""
@@ -492,7 +492,7 @@ def confirm_onboarding(
 @router.get("", response_model=List[PipelineResponse])
 def list_pipeline(
     status_filter: str = None,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     """Returns the live pipeline roster for the dashboard."""
@@ -509,7 +509,7 @@ def list_pipeline(
 
 @router.get("/my-status")
 def my_pipeline_status(
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     """Candidate checks if they have a pending confirmation."""
@@ -529,7 +529,7 @@ def my_pipeline_status(
 
 @router.get("/my-mentees", response_model=List[PipelineResponse])
 def my_mentees(
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     """TL/Buddy fetches candidates currently assigned to them in the pipeline."""
@@ -549,7 +549,7 @@ def evaluate_candidate(
     pipeline_id: int,
     payload: PipelineEvaluateRequest,
     background_tasks: BackgroundTasks,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     """Buddy/PM submits Day-5 evaluation. Unallocates from training and auto-allocates to target project on pass."""

@@ -205,7 +205,7 @@ def _serialize_module(module: OnboardingModule, include_answers: bool) -> dict:
 @router.get("/modules")
 def get_modules(
     include_drafts: bool = False,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user)
 ):
     """Get all onboarding modules sorted by order. Quiz answers are never included in the list."""
@@ -252,7 +252,7 @@ def download_quiz_sample():
 @router.get("/modules/{module_id}")
 def get_module(
     module_id: int,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user)
 ):
     """Retrieve a single module with its sections, documents, and questions.
@@ -277,7 +277,7 @@ def get_module(
 @router.post("/modules", response_model=OnboardingModuleResponse, status_code=status.HTTP_201_CREATED)
 def create_module(
     payload: OnboardingModuleCreate,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "pm", "hr"))
 ):
     """Create a new module. Restricted to Admins and PMs."""
@@ -329,7 +329,7 @@ def create_module(
 def update_module(
     module_id: int,
     payload: OnboardingModuleCreate,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "pm", "hr"))
 ):
     """Update a module and replace its nested sections/docs/questions. Restricted to Admins and PMs."""
@@ -385,7 +385,7 @@ def update_module(
 @router.delete("/modules/{module_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_module(
     module_id: int,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "pm", "hr"))
 ):
     """Delete a module. Restricted to Admins and PMs."""
@@ -404,7 +404,7 @@ class ModuleReorderPayload(BaseModel):
 @router.post("/modules/reorder")
 def reorder_modules(
     payload: ModuleReorderPayload,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "pm", "hr"))
 ):
     """Persist a new module display order.
@@ -428,7 +428,7 @@ def reorder_modules(
 def create_section(
     module_id: int,
     payload: OnboardingSectionCreate,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "pm", "hr"))
 ):
     """Create a section within a module, including nested documents and quiz questions."""
@@ -474,7 +474,7 @@ def create_section(
 @router.delete("/sections/{section_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_section(
     section_id: int,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "pm", "hr"))
 ):
     """Delete a section. Restricted to Admins and PMs."""
@@ -493,7 +493,7 @@ async def import_quiz_questions(
     module_id: int,
     section_id: int,
     file: UploadFile = File(...),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "pm", "hr"))
 ):
     """Import quiz questions from an Excel sheet into a specific section."""
@@ -567,7 +567,7 @@ async def import_quiz_questions(
 @router.post("/progress/section", response_model=OnboardingProgressResponse)
 def record_progress(
     payload: OnboardingProgressCreate,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user)
 ):
     """Mark a section complete for an employee."""
@@ -624,7 +624,7 @@ def record_progress(
 @router.get("/progress/{user_id}", response_model=List[OnboardingProgressResponse])
 def get_user_progress(
     user_id: int,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user)
 ):
     """Retrieve all completed sections for a candidate."""
@@ -648,7 +648,7 @@ class QuizSubmissionPayload(BaseModel):
 @router.post("/quiz/submit")
 def submit_quiz(
     payload: QuizSubmissionPayload,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user)
 ):
     """Submit quiz answers, scores them, and updates attempts."""
@@ -724,7 +724,7 @@ def submit_quiz(
 @router.get("/candidates/{user_id}/dashboard")
 def get_candidate_dashboard(
     user_id: int,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user)
 ):
     """Retrieve full onboarding progress metrics for a candidate."""
@@ -842,7 +842,7 @@ def get_candidate_dashboard(
 
 @router.get("/analytics/dashboard")
 def get_analytics_dashboard(
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "pm", "hr"))
 ):
     """Retrieve high-level onboarding KPIs and recent registrations."""
@@ -922,7 +922,7 @@ def get_analytics_dashboard(
     }
 @router.get("/analytics/full")
 def get_full_analytics(
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "pm", "hr"))
 ):
     """Retrieve full analytics data distributions and weekly metrics."""
@@ -1161,7 +1161,7 @@ def fetch_onboarding_reports_data(db: Session, candidates: Optional[List[User]] 
 
 @router.get("/reports")
 def get_onboarding_reports(
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "pm", "hr"))
 ):
     """Retrieve full detailed reports on candidate onboarding progress."""
@@ -1170,7 +1170,7 @@ def get_onboarding_reports(
 
 @router.get("/newly-onboarded")
 def get_newly_onboarded(
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "pm", "hr"))
 ):
     """Annotation employees not yet allocated to any project, with their onboarding
@@ -1226,7 +1226,7 @@ def get_newly_onboarded(
 
 @router.get("/reports/export")
 def export_onboarding_reports(
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "pm", "hr"))
 ):
     """Export onboarding progress report as a CSV file download."""
@@ -1267,7 +1267,7 @@ def export_onboarding_reports(
 @router.get("/mentors/{mentor_id}/mentees")
 def get_mentees(
     mentor_id: int,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "pm", "hr"))
 ):
     """Retrieve all candidate employees assigned to a PM (mentor) as mentees or allocated to their annotation projects."""

@@ -80,7 +80,7 @@ def get_badge_catalog(current_user: User = Depends(get_current_user)):
 def list_badges_by_employee(
     employee_id: int,
     status: Optional[str] = Query(None, description="active | expired | revoked"),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     employee = db.query(Employee).filter(Employee.id == employee_id).first()
@@ -105,7 +105,7 @@ def list_badges_by_employee(
 @router.get("/employee-badge-logs", response_model=List[dict])
 def list_badge_logs(
     employee_id: Optional[int] = None,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     query = db.query(EmployeeBadgeLog)
@@ -126,7 +126,7 @@ def list_badge_logs(
 def create_employee_badge(
     payload: EmployeeBadgeCreate,
     http_request: Request,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin")),
 ):
     if payload.badge_code not in VALID_BADGE_CODES:
@@ -184,7 +184,7 @@ def create_employee_badge(
 def revoke_employee_badge(
     badge_id: int,
     http_request: Request,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin")),
 ):
     badge = db.query(EmployeeBadge).filter(EmployeeBadge.id == badge_id).first()
@@ -219,7 +219,7 @@ def revoke_employee_badge(
 
 @router.post("/badges/expire")
 def run_badge_expiry(
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin")),
 ):
     count = expire_due_badges(db)

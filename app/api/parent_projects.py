@@ -88,7 +88,7 @@ def release_project_allocations(db: Session, parent_project_id: int) -> None:
 
 
 @router.get("", response_model=List[ParentProjectResponse])
-def get_all_parent_projects(db: Session = Depends(get_db)):
+def get_all_parent_projects(db: Session = Depends(get_db, scope="function")):
     """Get all parent projects with sub-project counts (optimized)."""
     parent_projects = db.query(ParentProject).order_by(ParentProject.created_at.desc()).all()
     
@@ -142,7 +142,7 @@ def get_all_parent_projects(db: Session = Depends(get_db)):
 def create_parent_project(
     parent_project: ParentProjectCreate,
     http_request: Request,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "pm")),
 ):
     """Create a new organization. Only the name is required; a PM is optional
@@ -201,7 +201,7 @@ def create_parent_project(
 
 
 @router.get("/{parent_project_id}", response_model=ParentProjectWithSubProjects)
-def get_parent_project(parent_project_id: int, db: Session = Depends(get_db)):
+def get_parent_project(parent_project_id: int, db: Session = Depends(get_db, scope="function")):
     """Get a parent project with its sub-projects."""
     pp = db.query(ParentProject).filter(ParentProject.id == parent_project_id).first()
     
@@ -251,7 +251,7 @@ def update_parent_project(
     parent_project_id: int,
     update_data: ParentProjectUpdate,
     http_request: Request,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "pm")),
 ):
     """Update a parent project."""
@@ -363,7 +363,7 @@ def update_parent_project(
 def delete_parent_project(
     parent_project_id: int,
     http_request: Request,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "pm")),
 ):
     """
@@ -447,7 +447,7 @@ def delete_parent_project(
 
 
 @router.get("/{parent_project_id}/context", response_model=dict, dependencies=[Depends(require_role("admin", "pm"))])
-def get_parent_context(parent_project_id: int, db: Session = Depends(get_db)):
+def get_parent_context(parent_project_id: int, db: Session = Depends(get_db, scope="function")):
     """
     Get context for inheriting into a new sub-project.
     Returns PM details and client info for auto-population.
@@ -472,7 +472,7 @@ def get_parent_context(parent_project_id: int, db: Session = Depends(get_db)):
 
 
 @router.get("/{parent_project_id}/clone-suggestions", response_model=dict, dependencies=[Depends(require_role("admin", "pm"))])
-def get_clone_suggestions(parent_project_id: int, db: Session = Depends(get_db)):
+def get_clone_suggestions(parent_project_id: int, db: Session = Depends(get_db, scope="function")):
     """
     Get allocation suggestions from the most recent sibling project (optimized).
     Implements the "Placeholder" Smart Cloning logic.

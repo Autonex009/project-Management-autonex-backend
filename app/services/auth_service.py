@@ -250,7 +250,7 @@ def _clone_user(u: User) -> User:
 def get_current_user(
     request: Request,
     token: Optional[str] = Depends(oauth2_scheme),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
 ) -> User:
     """
     FastAPI dependency – extracts the current user from the JWT.

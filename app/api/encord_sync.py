@@ -20,7 +20,7 @@ class SyncRange(BaseModel):
 
 
 @router.get("/preview")
-def preview(db: Session = Depends(get_db)):
+def preview(db: Session = Depends(get_db, scope="function")):
     """Read-only: which projects would be synced and the default window. No Encord call."""
     return encord_sync_service.preview(db)
 

@@ -252,7 +252,7 @@ def get_allocations_page(
     page_size: int = Query(10, ge=1, le=100),
     search: Optional[str] = Query(None, max_length=200),
     project_view: Optional[str] = Query("active", description="active | archived"),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "pm", "team_lead")),
 ):
     """Senior Principal Optimized Allocations Page:
@@ -467,7 +467,7 @@ def _background_send_bulk_unallocation_notifications(
 @router.get("/project/{project_id}/row", response_model=ProjectAllocationRow)
 def get_project_allocation_row(
     project_id: int,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "pm", "team_lead")),
 ):
     """Surgical single-row endpoint for Cache Surgery (~15ms).
@@ -489,7 +489,7 @@ def bulk_create_allocations(
     payload: BulkAllocationCreateRequest,
     background_tasks: BackgroundTasks,
     http_request: Request = None,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "pm", "team_lead")),
 ):
     """Bulk create allocations for multiple employees in 1 single atomic transaction.
@@ -608,7 +608,7 @@ def bulk_delete_allocations(
     payload: BulkAllocationDeleteRequest,
     background_tasks: BackgroundTasks,
     http_request: Request = None,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "pm", "team_lead")),
 ):
     """Bulk deactivate multiple allocations on a project in 1 atomic transaction.
@@ -750,7 +750,7 @@ def bulk_delete_allocations(
 @router.get("/project/{project_id}/detail", response_model=ProjectAllocationDetailResponse)
 def get_project_allocation_detail(
     project_id: int,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "pm", "team_lead")),
 ):
     """Full per-employee allocation list for ONE project. Fetched on demand
@@ -854,7 +854,7 @@ def get_project_allocation_detail(
 
 @router.get("/employee-projects", response_model=dict)
 def get_employee_current_projects(
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "pm", "team_lead")),
 ):
     """employee_id -> [{project_id, project_name, hours}] for every active
@@ -1073,7 +1073,7 @@ def enrich_allocation_response(allocation: Allocation, db: Session) -> dict:
 @router.post("/validate", response_model=AllocationValidationResponse, dependencies=[Depends(require_role("admin", "pm"))])
 def validate_allocation(
     data: AllocationValidationRequest,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db, scope="function")
 ):
     """
     Validate an allocation before saving.
@@ -1105,7 +1105,7 @@ def validate_allocation(
 def create_allocation(
     data: AllocationCreate,
     http_request: Request,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "pm")),
 ):
     """Create a new allocation with validation."""
@@ -1234,7 +1234,7 @@ def create_allocation(
 
 
 @router.get("/slim")
-def get_allocations_slim(db: Session = Depends(get_db)):
+def get_allocations_slim(db: Session = Depends(get_db, scope="function")):
     """Ultra-lightweight endpoint for popovers and UI counting."""
     allocs = db.query(Allocation.id, Allocation.employee_id, Allocation.sub_project_id, Allocation.role_tags).filter(
         Allocation.is_active == True
@@ -1242,7 +1242,7 @@ def get_allocations_slim(db: Session = Depends(get_db)):
     return [{"id": a[0], "employee_id": a[1], "sub_project_id": a[2], "role_tags": a[3]} for a in allocs]
 
 @router.get("", response_model=List[dict], dependencies=[Depends(require_role("admin", "pm"))])
-def get_allocations(db: Session = Depends(get_db)):
+def get_allocations(db: Session = Depends(get_db, scope="function")):
     """Get all allocations with enriched data (optimized to avoid N+1 queries)."""
     allocations = db.query(Allocation).filter(Allocation.is_active == True).all()
     
@@ -1273,7 +1273,7 @@ def get_allocations(db: Session = Depends(get_db)):
 @router.get("/employee-status", response_model=dict, dependencies=[Depends(require_role("admin", "pm"))])
 def get_employee_allocation_status(
     active_only: bool = True,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db, scope="function")
 ):
     """
     Get allocation status for all employees, grouped by status.
@@ -1283,7 +1283,7 @@ def get_employee_allocation_status(
 
 
 @router.get("/by-project/{project_id}", response_model=List[dict], dependencies=[Depends(require_role("admin", "pm"))])
-def get_allocations_by_project(project_id: int, db: Session = Depends(get_db)):
+def get_allocations_by_project(project_id: int, db: Session = Depends(get_db, scope="function")):
     """Get all allocations for a specific project."""
     allocations = db.query(Allocation).filter(
         Allocation.sub_project_id == project_id,
@@ -1295,7 +1295,7 @@ def get_allocations_by_project(project_id: int, db: Session = Depends(get_db)):
 @router.get("/by-employee/{employee_id}", response_model=List[dict])
 def get_allocations_by_employee(
     employee_id: int,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user)
 ):
     """Get all allocations for a specific employee."""
@@ -1317,7 +1317,7 @@ def update_allocation(
     data: AllocationUpdate,
     http_request: Request,
     background_tasks: BackgroundTasks = None,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "pm")),
 ):
     """Update an allocation with validation."""
@@ -1681,7 +1681,7 @@ def delete_allocation(
     allocation_id: int,
     http_request: Request,
     background_tasks: BackgroundTasks = None,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "pm")),
 ):
     """Delete an allocation."""

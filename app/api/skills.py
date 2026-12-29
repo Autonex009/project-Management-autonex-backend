@@ -14,14 +14,14 @@ router = APIRouter(prefix="/api/skills", tags=["skills"], dependencies=[Depends(
 
 
 @router.get("", response_model=List[Skill])
-def get_skills(db: Session = Depends(get_db)):
+def get_skills(db: Session = Depends(get_db, scope="function")):
     """Get all skills"""
     skills = skill_crud.get_all_skills(db)
     return [skill for skill in skills if skill.name in ALLOWED_SKILLS]
 
 
 @router.get("/summary")
-def get_skills_summary(db: Session = Depends(get_db)):
+def get_skills_summary(db: Session = Depends(get_db, scope="function")):
     """Get manpower summary by skill"""
     from collections import defaultdict
     from app.models.employee import Employee
@@ -56,7 +56,7 @@ def get_skills_summary(db: Session = Depends(get_db)):
 def create_skill(
     skill: SkillCreate,
     http_request: Request,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     """Create a new skill"""
@@ -92,7 +92,7 @@ def create_skill(
 def delete_skill(
     skill_id: int,
     http_request: Request,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     """Delete a skill"""

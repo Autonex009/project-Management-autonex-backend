@@ -124,6 +124,13 @@ SessionLocal = sessionmaker(
 Base = declarative_base()
 
 def get_db():
+    """One session per request. Always inject it as ``Depends(get_db, scope="function")``.
+
+    FastAPI's default scope closes a yield dependency only after the response has been sent
+    and its background tasks have finished, which keeps a pooled connection checked out
+    through slow clients and Slack calls. Function scope releases it when the endpoint
+    returns. tests/test_request_lifecycle.py fails if a route forgets it.
+    """
     db = SessionLocal()
     try:
         yield db

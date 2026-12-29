@@ -104,7 +104,7 @@ async def stream_chat(
 def confirm_leave(
     body: ConfirmLeaveRequest,
     user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
 ):
     """Execute a confirmed leave application."""
     if user.employee_id != body.employee_id:
@@ -154,7 +154,7 @@ def confirm_leave(
 def confirm_wfh(
     body: ConfirmWFHRequest,
     user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
 ):
     """Execute a confirmed WFH application."""
     if user.employee_id != body.employee_id:
@@ -194,7 +194,7 @@ def confirm_wfh(
 def cancel_leave_action(
     body: CancelLeaveRequest,
     user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
 ):
     """Execute a confirmed leave cancellation."""
     leave = db.query(Leave).filter(
@@ -224,7 +224,7 @@ def cancel_leave_action(
 def get_history(
     conversation_id: str,
     user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
 ):
     """Retrieve messages for a conversation."""
     messages = get_chat_history(conversation_id, db)
@@ -235,7 +235,7 @@ def get_history(
 @router.get("/conversations")
 def list_conversations(
     user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
 ):
     """List all conversations for the current user."""
     conversations = get_user_conversations(user.id, db)

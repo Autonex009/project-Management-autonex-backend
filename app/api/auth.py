@@ -196,7 +196,7 @@ def _get_cookie_settings():
 
 
 @router.post("/login", response_model=LoginResponse)
-def login(body: LoginRequest, db: Session = Depends(get_db)):
+def login(body: LoginRequest, db: Session = Depends(get_db, scope="function")):
     """Authenticate with email + password, returns JWT."""
     logger.info("[login] Attempt: email=%s portal=%s", body.email, body.portal)
 
@@ -381,7 +381,7 @@ def login(body: LoginRequest, db: Session = Depends(get_db)):
 
 
 @router.post("/forgot-password", response_model=MessageResponse)
-def forgot_password(body: ForgotPasswordRequest, request: Request, background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
+def forgot_password(body: ForgotPasswordRequest, request: Request, background_tasks: BackgroundTasks, db: Session = Depends(get_db, scope="function")):
     """
     Request a password reset link.
 
@@ -469,7 +469,7 @@ def forgot_password(body: ForgotPasswordRequest, request: Request, background_ta
 def reset_password(
     body: ResetPasswordRequest,
     token: str = Query(..., min_length=1),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
 ):
     """
     Reset password using a token from forgot-password.
@@ -544,7 +544,7 @@ def reset_password(
 
 
 @router.post("/logout")
-def logout(request: Request, db: Session = Depends(get_db)):
+def logout(request: Request, db: Session = Depends(get_db, scope="function")):
     """Invalidate current tokens immediately on server and client."""
     # 1. Bump token_version in DB to instantly invalidate all active JWTs for this user
     access_token = request.cookies.get("access_token")
@@ -588,7 +588,7 @@ def logout(request: Request, db: Session = Depends(get_db)):
     return response
 
 @router.post("/refresh")
-def refresh_access_token(request: Request, db: Session = Depends(get_db)):
+def refresh_access_token(request: Request, db: Session = Depends(get_db, scope="function")):
     refresh_token = request.cookies.get("refresh_token")
     if not refresh_token:
         raise HTTPException(status_code=401, detail="Refresh token missing")
@@ -633,7 +633,7 @@ def refresh_access_token(request: Request, db: Session = Depends(get_db)):
 
 
 @router.get("/me", response_model=UserResponse)
-def get_me(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def get_me(user: User = Depends(get_current_user), db: Session = Depends(get_db, scope="function")):
     """Return the currently authenticated user profile."""
     return build_user_response(user, db)
 
@@ -657,7 +657,7 @@ def verify_token(request: Request):
 def change_password(
     body: ChangePasswordRequest,
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
 ):
     """
     Allow an authenticated user to change their password.

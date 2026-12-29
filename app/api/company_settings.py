@@ -60,7 +60,7 @@ def get_canteen_authorized_emails(db: Optional[Session] = None) -> set:
 
 
 def require_canteen_manager(
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ) -> User:
     """Authorize admins, HR, or explicitly designated canteen managers."""
@@ -186,7 +186,7 @@ def get_canteen_menu():
 def update_canteen_menu(
     payload: CanteenMenuPayload,
     http_request: Request,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_canteen_manager),
 ):
     """Update daily canteen lunch menu (Admin, HR, or authorized canteen managers).
@@ -255,13 +255,13 @@ def get_current_admin_ip(http_request: Request):
 
 
 @router.get("", response_model=List[CompanySettingResponse], dependencies=[Depends(require_role("admin"))])
-def list_settings(db: Session = Depends(get_db)):
+def list_settings(db: Session = Depends(get_db, scope="function")):
     """Return all company settings."""
     return db.query(CompanySetting).order_by(CompanySetting.key).all()
 
 
 @router.get("/{key}", response_model=CompanySettingResponse, dependencies=[Depends(require_role("admin"))])
-def get_setting(key: str, db: Session = Depends(get_db)):
+def get_setting(key: str, db: Session = Depends(get_db, scope="function")):
     """Return a single setting by its key."""
     setting = db.query(CompanySetting).filter(CompanySetting.key == key).first()
     if not setting:
@@ -274,7 +274,7 @@ def upsert_setting(
     key: str,
     payload: CompanySettingUpsert,
     http_request: Request,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin")),
 ):
     """Create or update a setting by its key (admin-only)."""
@@ -360,7 +360,7 @@ def upsert_setting(
 def delete_setting(
     key: str,
     http_request: Request,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin")),
 ):
     """Delete a setting by its key (admin-only)."""

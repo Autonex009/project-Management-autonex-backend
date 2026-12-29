@@ -31,7 +31,7 @@ from app.models.wfh import WFHRequest
 router = APIRouter(prefix="/api/analytics", tags=["Analytics"], dependencies=[Depends(require_role("admin", "pm", "hr"))])
 
 @router.get("/pm/{pm_id}/team-summary")
-def get_pm_team_summary(pm_id: int, db: Session = Depends(get_db)):
+def get_pm_team_summary(pm_id: int, db: Session = Depends(get_db, scope="function")):
     """
     Returns a slimmed-down list of employees allocated to any project managed by this PM.
     Replaces the fat /api/allocations and /api/employees payloads for the PM dashboard.
@@ -71,7 +71,7 @@ def get_pm_team_summary(pm_id: int, db: Session = Depends(get_db)):
 def get_dashboard_kpis(
     request: Request,
     response: Response,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user)
 ):
     from app.models.employee import Employee
@@ -546,7 +546,7 @@ def project_analytics(
     sub_project_id: int,
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     allowed_ids = _get_pm_associated_sub_project_ids(db, current_user)
@@ -731,7 +731,7 @@ def summary(
     range: Optional[str] = None,
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     latest = db.query(func.max(EncordDailyTimeSpent.metric_date)).scalar()
@@ -950,7 +950,7 @@ def autonex_project_kpis(
     range: Optional[str] = None,
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     """6 Autonex-only KPIs + daily time graph for one project, over the given range."""
@@ -975,7 +975,7 @@ def autonex_global_kpis(
     range: Optional[str] = None,
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     """6 Autonex-only KPIs + daily time graph across ALL mapped projects, over the range."""
@@ -994,7 +994,7 @@ def autonex_global_kpis(
 
 @router.get("/autonex/overview")
 def autonex_overview(
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     """Dashboard: most active Autonex user and most active project (by time), this month."""
@@ -1097,7 +1097,7 @@ def my_encord_activity(
     date_to: Optional[str] = None,
     sub_project_id: Optional[int] = None,
     employee_id: Optional[int] = None,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     """The signed-in user's OWN Encord platform hours per day (last `days` days or date range).
@@ -1204,7 +1204,7 @@ def get_leaderboard(
     range: Optional[str] = "month",
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     """Admin leaderboard: rank Autonex team members by platform hours over preset windows or custom dates."""
@@ -1388,7 +1388,7 @@ def get_leaderboard(
 
 @me_router.get("/my-ranks")
 def get_my_ranks(
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     """Ultra-lightweight endpoint returning only the logged-in user's daily, weekly, and monthly ranks."""

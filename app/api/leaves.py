@@ -87,7 +87,7 @@ def validate_half_day_timing(
 router = APIRouter(prefix="/api/leaves", tags=["Leaves"], dependencies=[Depends(get_current_user)])
 
 @router.get("/today-ids")
-def get_leaves_today_ids(db: Session = Depends(get_db)):
+def get_leaves_today_ids(db: Session = Depends(get_db, scope="function")):
     """Ultra-lightweight endpoint returning only employee IDs on leave today."""
     today = today_ist()
     leaves = db.query(Leave.employee_id).filter(
@@ -103,7 +103,7 @@ def get_employee_leave_balances(
     employee_id: Optional[int] = None,
     year: Optional[int] = None,
     month: Optional[int] = None,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     """
@@ -218,7 +218,7 @@ def get_employee_leave_balances(
     return balances
 
 @router.get("/team-summary")
-def get_team_leaves_summary(pm_id: int, db: Session = Depends(get_db)):
+def get_team_leaves_summary(pm_id: int, db: Session = Depends(get_db, scope="function")):
     """
     Returns only upcoming/active leaves for a specific PM's team members.
     Drastically cuts down payload size for the PM Dashboard.
@@ -594,7 +594,7 @@ def get_all_leaves(
     employee_id: Optional[int] = None,
     start_date: Optional[date_type] = None,
     end_date: Optional[date_type] = None,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user)
 ):
     """Get all leaves, optionally filtered by employee_id, start_date, or end_date"""
@@ -636,7 +636,7 @@ def get_all_leaves(
 @router.get("/calendar", response_model=dict)
 def get_calendar(
     month: str = Query(..., description="YYYY-MM"),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     """
@@ -792,7 +792,7 @@ def get_leaves_page(
     today_only: bool = Query(False),
     sort: Optional[str] = Query(""),
     employee_id: Optional[int] = None,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     """
@@ -873,7 +873,7 @@ def get_leaves_page(
 
 @router.get("/kpi")
 def get_leaves_kpi(
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     """
@@ -972,7 +972,7 @@ def get_holidays_and_policy(
 @router.get("/{leave_id}", response_model=LeaveSchema)
 def get_leave(
     leave_id: int,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user)
 ):
     leave = db.query(Leave).filter(Leave.id == leave_id).first()
@@ -1164,7 +1164,7 @@ def create_leave(
     payload: LeaveCreate,
     http_request: HTTPRequest,
     background_tasks: BackgroundTasks,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user)
 ):
     check_leave_access(payload.employee_id, current_user, db)
@@ -1332,7 +1332,7 @@ class ApproveBody(BaseModel):
 def apply_leave_to_razorpay(
     leave_id: int,
     http_request: HTTPRequest,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "pm")),
 ):
     leave = db.query(Leave).filter(Leave.id == leave_id).first()
@@ -1391,7 +1391,7 @@ def update_leave(
     leave_id: int,
     payload: LeaveCreate,
     http_request: HTTPRequest,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user)
 ):
     leave = db.query(Leave).filter(Leave.id == leave_id).first()
@@ -1552,7 +1552,7 @@ def approve_leave(
     http_request: HTTPRequest,
     approved_by: int = Query(default=0, deprecated=True),
     body: ApproveBody = Body(default=ApproveBody()),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "pm")),
 ):
     """Approve a leave request. The approver is taken from the authenticated session.
@@ -1677,7 +1677,7 @@ def reject_leave(
     leave_id: int,
     http_request: HTTPRequest,
     approved_by: int = Query(default=0, deprecated=True),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "pm")),
 ):
     """Reject a leave request. Rejecter comes from the session; ``approved_by`` is ignored."""
@@ -1759,7 +1759,7 @@ def undo_reject_leave(
     leave_id: int,
     http_request: HTTPRequest,
     approved_by: int = Query(default=0, deprecated=True),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "pm")),
 ):
     """Reopen a rejected leave back to pending. ``approved_by`` is ignored."""
@@ -1847,7 +1847,7 @@ def undo_approve_leave(
     leave_id: int,
     http_request: HTTPRequest,
     approved_by: int = Query(default=0, deprecated=True),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "pm")),
 ):
     """Revoke an approval, reverting the leave back to pending. Reverses the Razorpay
@@ -1921,7 +1921,7 @@ def undo_approve_leave(
 def delete_leave(
     leave_id: int,
     http_request: HTTPRequest,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user)
 ):
     leave = db.query(Leave).filter(Leave.id == leave_id).first()

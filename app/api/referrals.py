@@ -115,7 +115,7 @@ def _enrich(ref: Referral, db: Session) -> ReferralResponse:
 def submit_referral(
     body: ReferralCreate,
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
 ):
     """Employee submits a candidate referral."""
     # Resolve referrer employee record
@@ -172,7 +172,7 @@ def list_referrals(
     referrer_id: Optional[int] = Query(None),
     status_filter: Optional[str] = Query(None, alias="status"),
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
 ):
     """
     Admin: all referrals (optionally filtered).
@@ -201,7 +201,7 @@ def list_referrals(
 def get_referral(
     referral_id: int,
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
 ):
     ref = db.query(Referral).filter(Referral.id == referral_id).first()
     if not ref:
@@ -224,7 +224,7 @@ def update_referral_status(
     referral_id: int,
     body: StatusUpdate,
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
 ):
     """Admin-only: update referral status and optionally add a note."""
     if current_user.role not in ("admin", "hr"):
@@ -279,7 +279,7 @@ def update_referral_status(
 def delete_referral(
     referral_id: int,
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
 ):
     """
     Employee: can withdraw only their own pending referrals.
@@ -351,7 +351,7 @@ def external_list_referrals(
     status_filter: Optional[str] = Query(None, alias="status"),
     position: Optional[str] = Query(None),
     since: Optional[date] = Query(None, description="Return only referrals submitted on or after this date (YYYY-MM-DD)"),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     _: None = Depends(_verify_api_key),
 ):
     q = db.query(Referral)

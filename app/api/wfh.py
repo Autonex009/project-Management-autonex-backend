@@ -30,7 +30,7 @@ def is_privileged_actor(user) -> bool:
     return getattr(user, "role", None) in ("admin", "hr", "pm", "team_lead")
 
 @router.get("/today-ids")
-def get_wfh_today_ids(db: Session = Depends(get_db)):
+def get_wfh_today_ids(db: Session = Depends(get_db, scope="function")):
     """Ultra-lightweight endpoint returning only employee IDs WFH today."""
     today = today_ist()
     wfh = db.query(WFHRequest.employee_id).filter(
@@ -254,7 +254,7 @@ def get_wfh_page(
     today_only: bool = Query(False),
     sort: Optional[str] = Query("", description="'' | 'asc' | 'desc'  (wfh_date)"),
     employee_id: Optional[int] = None,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     """
@@ -339,7 +339,7 @@ def get_wfh_page(
 def get_wfh_requests(
     employee_id: Optional[int] = Query(None),
     month: Optional[str] = Query(None, description="YYYY-MM"),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user)
 ):
     """Get WFH requests. Filter by employee_id and/or month (YYYY-MM)."""
@@ -405,7 +405,7 @@ def get_wfh_requests(
 def create_wfh_request(
     payload: WFHCreate,
     http_request: Request,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user)
 ):
     """Submit a WFH request."""
@@ -601,7 +601,7 @@ def approve_wfh(
     http_request: Request,
     approved_by: int = Query(0, deprecated=True),
     body: WFHApproveBody = WFHApproveBody(),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "pm")),
 ):
     """Approve a WFH request. Approver comes from the session; ``approved_by`` is ignored."""
@@ -680,7 +680,7 @@ def reject_wfh(
     http_request: Request,
     approved_by: int = Query(0, deprecated=True),
     body: WFHApproveBody = WFHApproveBody(),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "pm")),
 ):
     """Reject a WFH request. Rejecter comes from the session; ``approved_by`` is ignored."""
@@ -748,7 +748,7 @@ def undo_reject_wfh(
     wfh_id: int,
     http_request: Request,
     approved_by: int = Query(0, deprecated=True),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "pm")),
 ):
     """Reopen a rejected WFH request back to pending. ``approved_by`` is ignored."""
@@ -824,7 +824,7 @@ def undo_approve_wfh(
     wfh_id: int,
     http_request: Request,
     approved_by: int = Query(0, deprecated=True),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "pm")),
 ):
     """Revoke an approval, reverting the WFH request back to pending. ``approved_by`` ignored."""
@@ -883,7 +883,7 @@ def update_wfh_request(
     wfh_id: int,
     payload: WFHCreate,
     http_request: Request,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user)
 ):
     """Edit a WFH request. Only allowed before the WFH date."""
@@ -965,7 +965,7 @@ def update_wfh_request(
 def delete_wfh(
     wfh_id: int,
     http_request: Request,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user)
 ):
     req = db.query(WFHRequest).filter(WFHRequest.id == wfh_id).first()

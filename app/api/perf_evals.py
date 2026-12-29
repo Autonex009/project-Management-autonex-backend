@@ -506,7 +506,7 @@ def export_perf_evals_excel(
     role_filter: Optional[str] = None,
     pm_id: Optional[str] = None,
     type: Optional[str] = None,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     """Export filtered performance evaluations to Excel (.xlsx) matching the Performance table."""
@@ -595,7 +595,7 @@ def list_evals(
     type: Optional[str] = None,  # 'employee' (exclude pm self evals), 'pm' (only pm self evals), 'bonus'
     page: int = Query(1, ge=1),
     limit: int = Query(25, ge=1, le=500),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user)
 ):
     page_num = page if isinstance(page, int) else int(getattr(page, "default", 1))
@@ -678,7 +678,7 @@ def get_admin_perf_kpi(
     role_filter: Optional[str] = None,
     search: Optional[str] = None,
     type: Optional[str] = None,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "hr", "pm"))
 ):
     # ── 1. Dual-Tier Cache Check (L1 RAM -> L2 Redis) ───────────────────
@@ -812,7 +812,7 @@ def get_admin_perf_kpi(
 @router.get("/dashboard", response_model=dict)
 
 def get_review_dashboard(
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "pm", "hr", "team_lead")),
 ):
     """Pre-scoped, pre-aggregated data for the Performance Reviews page.
@@ -902,7 +902,7 @@ def get_review_dashboard(
 @router.post("", response_model=PerfEvalResponse, status_code=201)
 def create_eval(
     payload: PerfEvalCreate,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user)
 ):
     from zoneinfo import ZoneInfo
@@ -1018,7 +1018,7 @@ def create_eval(
 def review_eval(
     eval_id: int,
     payload: PerfEvalReview,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "pm")),
 ):
     ev = db.query(PerfEvaluation).filter(PerfEvaluation.id == eval_id).first()
@@ -1079,7 +1079,7 @@ def review_eval(
 @router.delete("/{eval_id}")
 def delete_eval(
     eval_id: int,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "pm")),
 ):
     ev = db.query(PerfEvaluation).filter(PerfEvaluation.id == eval_id).first()

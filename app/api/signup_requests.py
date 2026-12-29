@@ -202,7 +202,7 @@ def _to_response(req: SignupRequest) -> SignupRequestResponse:
 def request_email_verification(
     payload: EmailVerifyRequest,
     request: Request,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
 ):
     """Step 1 — public. Email the applicant a link to the actual signup form.
 
@@ -254,7 +254,7 @@ def request_email_verification(
 @router.get("/verify-email/check")
 def check_email_verification(
     token: str = Query(..., min_length=1),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
 ):
     """Validate a signup link and hand back the address it proves — public.
 
@@ -271,7 +271,7 @@ def check_email_verification(
 def submit_signup_request(
     payload: SignupRequestCreate,
     http_request: Request,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
 ):
     """Step 2 — public, but only reachable with a valid verification token.
 
@@ -347,7 +347,7 @@ def submit_signup_request(
 
 
 @router.get("/counts", response_model=SignupRequestCountsResponse, dependencies=[Depends(require_role("admin", "hr"))])
-def get_signup_request_counts(db: Session = Depends(get_db)):
+def get_signup_request_counts(db: Session = Depends(get_db, scope="function")):
     """Return pending/approved/rejected/total counts for tab badges."""
     from sqlalchemy import func
     rows = (
@@ -369,7 +369,7 @@ def list_signup_requests(
     search: Optional[str] = Query(None, description="Case-insensitive search on name, email, or designation"),
     page: int = Query(1, ge=1),
     page_size: int = Query(10, ge=1, le=100),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
 ):
     """List signup requests with server-side pagination and search."""
     q = db.query(SignupRequest)
@@ -402,7 +402,7 @@ def approve_signup_request(
     request_id: int,
     http_request: Request,
     reviewed_by: int = Query(0, deprecated=True),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "hr")),
 ):
     """Approve a signup request — creates employee + user accounts and emails credentials.
@@ -556,7 +556,7 @@ def update_signup_request(
     request_id: int,
     payload: UpdateSignupRequest,
     http_request: Request,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "hr")),
 ):
     """Update editable fields (employee_type, designation) on a pending signup request."""
@@ -611,7 +611,7 @@ def reject_signup_request(
     http_request: Request,
     reviewed_by: int = Query(0, deprecated=True),
     body: RejectBody = RejectBody(),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "hr")),
 ):
     """Reject a signup request and optionally notify the applicant.
@@ -661,7 +661,7 @@ def undo_reject_signup_request(
     request_id: int,
     http_request: Request,
     reviewed_by: int = Query(0, deprecated=True),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "hr")),
 ):
     req = db.query(SignupRequest).filter(SignupRequest.id == request_id).first()
@@ -704,7 +704,7 @@ def undo_approve_signup_request(
     http_request: Request,
     reviewed_by: int = Query(0, deprecated=True),
     body: RejectBody = RejectBody(),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "hr")),
 ):
     req = db.query(SignupRequest).filter(SignupRequest.id == request_id).first()
