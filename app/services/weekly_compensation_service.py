@@ -29,12 +29,7 @@ DEFAULT_WEEKLY_HOURLY_RATE = Decimal("166.67")
 MAX_WEEKLY_COMP_PAYOUT = Decimal("1000.00")
 
 # Zero-DB L1 RAM Cache for Company Settings (300-second TTL, 0.0005 ms lookup)
-_company_rate_l1_cache = InMemoryTTLCache(ttl_seconds=300.0, max_size=10)
-
-
-def invalidate_weekly_comp_rate_cache() -> None:
-    """Invalidate cached hourly rate in RAM (e.g. after admin update)."""
-    _company_rate_l1_cache.invalidate()
+_company_rate_l1_cache = InMemoryTTLCache(ttl_seconds=300.0, max_size=10, tables=("company_settings",))
 
 
 def is_weekend_or_holiday(d: date) -> bool:

@@ -1,14 +1,17 @@
 """Daily check-in/check-out API — attendance mode + today's project(s) + mood."""
 import logging
+from contextlib import nullcontext
 from datetime import datetime
+from functools import lru_cache
 from zoneinfo import ZoneInfo
 from typing import Optional, List
 from pydantic import BaseModel
 
 from fastapi import APIRouter, Depends, HTTPException, Response, BackgroundTasks, Request
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only
 
 from app.db.database import get_db
+from app.services.view_cache import cached_get
 from app.models.allocation import Allocation
 from app.models.project import Project
 from app.models.parent_project import MainProject
@@ -21,7 +24,7 @@ from app.utils.client_ip import get_client_ip, parse_ip_whitelist, is_ip_allowed
 from app.services.auth_service import get_current_user, require_role
 from app.services.project_scope import can_act_on_project, has_full_access, get_authorized_project_ids
 from app.services.allocation_service import sync_employee_allocations_from_checkin
-from app.services.project_cache import invalidate_my_projects_cache, get_redis_client, InMemoryTTLCache
+from app.services.project_cache import InMemoryTTLCache, fetch_l1_l2_single_flight, get_redis_client
 from app.utils.excel_export import build_excel_bytes, export_db_guard, run_single_flight_export
 from app.schemas.checkin import (
     CheckInCreate,
@@ -39,7 +42,6 @@ from app.schemas.checkin import (
 )
 from app.services.checkin_pulse_service import (
     get_pulse_data_cached,
-    invalidate_checkin_pulse_cache,
     record_employee_nudged_today,
     record_multiple_employees_nudged_today,
     get_nudged_employee_ids_today,
@@ -64,228 +66,56 @@ router = APIRouter(prefix="/api/checkins", tags=["checkins"], dependencies=[Depe
 
 IST = ZoneInfo("Asia/Kolkata")
 
-_project_names_cache: dict[int, str] = {}
-_project_names_cache_expiry: float = 0.0
-_project_names_cache_lock = threading.Lock()
+_project_names_cache = InMemoryTTLCache(ttl_seconds=60.0, max_size=1, tables=("daily_sheets",))
 
-def _get_cached_project_names(db: Session, ttl: float = 60.0) -> dict[int, str]:
-    """Return a map of project_id -> project_name cached in RAM with a 60s TTL.
-    Uses thread-safe double-checked locking with monotonic clock, defensive copies,
-    and stale-while-revalidate fallback to protect against DB spikes and mutations.
+
+def _get_cached_project_names(db: Session) -> dict[int, str]:
+    """Map of project_id -> project_name. Refreshed as soon as a project changes."""
+    names = _project_names_cache.get("all")
+    if names is None:
+        names = {r[0]: r[1] for r in db.query(Project.id, Project.name).all()}
+        _project_names_cache.set("all", names)
+    return names.copy()
+
+
+_checkin_ip_cache = InMemoryTTLCache(ttl_seconds=60.0, max_size=4)  # key carries the table version
+_compile_ip_list = lru_cache(maxsize=8)(lambda raw: tuple(parse_ip_whitelist(raw)))
+
+
+def get_cached_checkin_ip_policy(db: Optional[Session] = None):
+    """(allowed networks, is the restriction enabled) for the office Wi-Fi check-in rule.
+
+    Shared through RAM and Redis, and reloaded as soon as a company setting changes.
     """
-    global _project_names_cache, _project_names_cache_expiry
-    now = time.monotonic()
-    if now < _project_names_cache_expiry and _project_names_cache:
-        return _project_names_cache.copy()
+    def load() -> dict:
+        from app.db.database import SessionLocal
 
-    with _project_names_cache_lock:
-        now = time.monotonic()
-        if now < _project_names_cache_expiry and _project_names_cache:
-            return _project_names_cache.copy()
-        try:
-            _project_names_cache = {r[0]: r[1] for r in db.query(Project.id, Project.name).all()}
-            _project_names_cache_expiry = now + ttl
-        except Exception as exc:
-            logger.warning("Failed to refresh project names cache: %s", exc)
-            if _project_names_cache:
-                return _project_names_cache.copy()
-            raise
-        return _project_names_cache.copy()
+        with (nullcontext(db) if db is not None else SessionLocal()) as session:
+            values = dict(
+                session.query(CompanySetting.key, CompanySetting.value)
+                .filter(CompanySetting.key.in_(["checkin_ip_list", "checkin_ip_restriction_enabled"]))
+                .all()
+            )
+        toggle = (values.get("checkin_ip_restriction_enabled") or "true").strip().lower()
+        return {
+            "raw_ips": values.get("checkin_ip_list") or "",
+            "is_enabled": toggle not in ("false", "0", "off", "no"),
+        }
 
-_checkin_ip_cache = {
-    "networks": [],
-    "is_enabled": True,
-    "expiry": 0.0,
-    "version": 0,
-    "last_ver_check": 0.0,
-}
-_checkin_ip_lock = threading.Lock()
-REDIS_IP_POLICY_KEY = "cache:checkin_ip_policy"
-REDIS_IP_POLICY_VER_KEY = "cache:checkin_ip_policy:ver"
-REDIS_IP_POLICY_LOCK_KEY = "lock:checkin_ip_policy"
-REDIS_IP_POLICY_TTL = 86400  # 24 hours (event-invalidated on PUT/DELETE in company_settings)
+    try:
+        policy = fetch_l1_l2_single_flight(
+            cache_key="cache:checkin_ip_policy",
+            l1_cache=_checkin_ip_cache,
+            fetch_fn=load,
+            tables=("company_settings",),
+        )
+    except Exception as exc:
+        # An empty list allows everyone. Use it for this request only, never cache it: a
+        # database hiccup must not switch the rule off for later check-ins.
+        logger.warning("checkins: could not load the IP policy (%s); allowing this request", exc)
+        return (), True
+    return _compile_ip_list(policy["raw_ips"]), policy["is_enabled"]
 
-def get_cached_checkin_ip_policy(db: Optional[Session] = None, ttl: float = 60.0):
-    """Retrieve pre-compiled IP network objects and emergency toggle state.
-    
-    Architecture (Skills3.md Enterprise Dual-Tier Standard):
-    1. Tier 1 (L1 RAM): Sub-microsecond (<0.0005 ms) memory lookup with atomic versioning.
-    2. Tier 2 (L2 Redis): Distributed cached payload (~0.8 ms) shared across all worker dynos.
-    3. Thundering Herd Mutex: In-process threading.Lock() + Redis Distributed Lock (SET NX EX)
-       guaranteeing exactly 1 query executes across all pods during cold misses or invalidation.
-    4. Safe Invalidation: Atomic integer version counter (INCR) orphaning stale L1 across workers.
-    5. Tier 3 (PostgreSQL L3): Column projection query releasing connection in < 2ms.
-    """
-    now = time.monotonic()
-    
-    # 1. Tier 1: Check In-Process RAM Cache with 2-second micro-window version verification
-    if now < _checkin_ip_cache["expiry"]:
-        # Micro-check version against Redis every 2.0s to detect cross-pod invalidation
-        if now - _checkin_ip_cache["last_ver_check"] >= 2.0:
-            redis_client = get_redis_client()
-            if redis_client:
-                try:
-                    ver_str = redis_client.get(REDIS_IP_POLICY_VER_KEY)
-                    current_ver = int(ver_str) if ver_str else 1
-                    if current_ver != _checkin_ip_cache["version"]:
-                        # Another worker incremented the version; orphan local L1
-                        _checkin_ip_cache["expiry"] = 0.0
-                    else:
-                        _checkin_ip_cache["last_ver_check"] = now
-                except Exception:
-                    # Circuit breaker: retain local L1 on transient Redis read error
-                    _checkin_ip_cache["last_ver_check"] = now
-        
-        if now < _checkin_ip_cache["expiry"]:
-            return tuple(_checkin_ip_cache["networks"]), _checkin_ip_cache["is_enabled"]
-
-    # Level 1 In-Process Mutex: Coalesce concurrent threads in this worker process
-    with _checkin_ip_lock:
-        now = time.monotonic()
-        if now < _checkin_ip_cache["expiry"]:
-            return tuple(_checkin_ip_cache["networks"]), _checkin_ip_cache["is_enabled"]
-
-        redis_client = get_redis_client()
-        active_ver = 1
-        if redis_client:
-            try:
-                ver_str = redis_client.get(REDIS_IP_POLICY_VER_KEY)
-                active_ver = int(ver_str) if ver_str else 1
-            except Exception:
-                active_ver = 1
-
-        # 2. Tier 2: Check L2 Redis Global Cache (Shared across all workers & dynos)
-        if redis_client:
-            try:
-                cached_data = redis_client.get(REDIS_IP_POLICY_KEY)
-                if cached_data:
-                    data = json.loads(cached_data)
-                    compiled = parse_ip_whitelist(data.get("raw_ips", ""))
-                    is_enabled = bool(data.get("is_enabled", True))
-                    _checkin_ip_cache["networks"] = compiled
-                    _checkin_ip_cache["is_enabled"] = is_enabled
-                    _checkin_ip_cache["expiry"] = now + ttl
-                    _checkin_ip_cache["version"] = active_ver
-                    _checkin_ip_cache["last_ver_check"] = now
-                    return tuple(compiled), is_enabled
-            except Exception as exc:
-                logger.debug("checkins: Redis IP policy read failed (%s), falling back to DB", exc)
-
-        # Level 2 Distributed Single-Flight Lock: Coalesce requests across DIFFERENT dynos/workers
-        token = str(uuid.uuid4())
-        acquired_dist_lock = False
-        if redis_client:
-            try:
-                acquired_dist_lock = bool(
-                    redis_client.set(REDIS_IP_POLICY_LOCK_KEY, token, ex=5, nx=True)
-                )
-            except Exception as exc:
-                logger.debug("checkins: Redis lock acquisition failed (%s), proceeding via circuit breaker", exc)
-                acquired_dist_lock = True  # Circuit breaker fallback
-
-        if not acquired_dist_lock and redis_client:
-            # LOSER PATH: Wait briefly while winner populates L2 from PostgreSQL
-            for _ in range(15):  # Wait up to 375ms (15 x 25ms)
-                time.sleep(0.025)
-                now_wait = time.monotonic()
-                if now_wait < _checkin_ip_cache["expiry"]:
-                    return tuple(_checkin_ip_cache["networks"]), _checkin_ip_cache["is_enabled"]
-                try:
-                    cached_data = redis_client.get(REDIS_IP_POLICY_KEY)
-                    if cached_data:
-                        data = json.loads(cached_data)
-                        compiled = parse_ip_whitelist(data.get("raw_ips", ""))
-                        is_enabled = bool(data.get("is_enabled", True))
-                        _checkin_ip_cache["networks"] = compiled
-                        _checkin_ip_cache["is_enabled"] = is_enabled
-                        _checkin_ip_cache["expiry"] = now_wait + ttl
-                        _checkin_ip_cache["version"] = active_ver
-                        _checkin_ip_cache["last_ver_check"] = now_wait
-                        return tuple(compiled), is_enabled
-                except Exception:
-                    pass
-
-        # WINNER PATH: Execute exactly 1 DB query (PostgreSQL L3)
-        try:
-            now = time.monotonic()
-            if now < _checkin_ip_cache["expiry"]:
-                return tuple(_checkin_ip_cache["networks"]), _checkin_ip_cache["is_enabled"]
-
-            # Single fast column-projection query
-            settings = []
-            try:
-                if db is not None:
-                    settings = (
-                        db.query(CompanySetting.key, CompanySetting.value)
-                        .filter(CompanySetting.key.in_(["checkin_ip_list", "checkin_ip_restriction_enabled"]))
-                        .all()
-                    )
-                else:
-                    from app.db.database import SessionLocal
-                    with SessionLocal() as session:
-                        settings = (
-                            session.query(CompanySetting.key, CompanySetting.value)
-                            .filter(CompanySetting.key.in_(["checkin_ip_list", "checkin_ip_restriction_enabled"]))
-                            .all()
-                        )
-            except Exception as exc:
-                logger.warning("checkins: Failed to query company_settings for IP policy (%s), falling back to default open policy", exc)
-                settings = []
-
-            settings_map = {k: v for k, v in settings}
-
-            raw_ips = settings_map.get("checkin_ip_list", "")
-            toggle_val = (settings_map.get("checkin_ip_restriction_enabled") or "true").strip().lower()
-            is_enabled = toggle_val not in ("false", "0", "off", "no")
-
-            compiled_networks = parse_ip_whitelist(raw_ips)
-            _checkin_ip_cache["networks"] = compiled_networks
-            _checkin_ip_cache["is_enabled"] = is_enabled
-            _checkin_ip_cache["expiry"] = now + ttl
-            _checkin_ip_cache["version"] = active_ver
-            _checkin_ip_cache["last_ver_check"] = now
-
-            # Backfill L2 Redis
-            if redis_client:
-                try:
-                    payload = json.dumps({"raw_ips": raw_ips, "is_enabled": is_enabled})
-                    redis_client.set(REDIS_IP_POLICY_KEY, payload, ex=REDIS_IP_POLICY_TTL)
-                except Exception as exc:
-                    logger.debug("checkins: Redis IP policy backfill failed: %s", exc)
-
-            return tuple(compiled_networks), is_enabled
-        finally:
-            # Safe lock release via atomic Lua script (never release another worker's expired lock)
-            if redis_client and acquired_dist_lock:
-                release_lua = """
-                    if redis.call("get", KEYS[1]) == ARGV[1] then
-                        return redis.call("del", KEYS[1])
-                    else
-                        return 0
-                    end
-                """
-                try:
-                    redis_client.eval(release_lua, 1, REDIS_IP_POLICY_LOCK_KEY, token)
-                except Exception as exc:
-                    logger.debug("checkins: Redis lock release failed: %s", exc)
-
-def invalidate_checkin_ip_cache():
-    """Immediately invalidate IP policy cache across L1 RAM and L2 Redis upon admin updates.
-    Increments the atomic version counter in Redis so all worker pods immediately orphan
-    their local L1 cache within the 2.0s tick without waiting for full TTL expiry.
-    """
-    global _checkin_ip_cache
-    with _checkin_ip_lock:
-        _checkin_ip_cache["expiry"] = 0.0
-        _checkin_ip_cache["version"] = 0
-        _checkin_ip_cache["last_ver_check"] = 0.0
-    redis_client = get_redis_client()
-    if redis_client:
-        try:
-            redis_client.incr(REDIS_IP_POLICY_VER_KEY)
-            redis_client.delete(REDIS_IP_POLICY_KEY)
-        except Exception as exc:
-            logger.debug("checkins: Redis IP policy invalidation failed: %s", exc)
 
 def _get_ist_today():
     return datetime.now(IST).date()
@@ -453,9 +283,18 @@ def _hydrate_checkin_rows(db: Session, results: list, scoped_project_ids=None) -
 
 
 def _build_paginated_checkins(db: Session, base_query, page: int, limit: int, kpis: dict, scoped_project_ids=None, sort_pending_priority: bool = False):
-    total = base_query.count()
     ordered_query = _order_checkin_results(db, base_query, sort_pending_priority=sort_pending_priority)
-    results = ordered_query.offset((page - 1) * limit).limit(limit).all()
+    if page == 1:
+        peek = ordered_query.limit(limit + 1).all()
+        if len(peek) <= limit:
+            results = peek
+            total = len(results)
+        else:
+            results = peek[:limit]
+            total = base_query.count()
+    else:
+        total = base_query.count()
+        results = ordered_query.offset((page - 1) * limit).limit(limit).all()
     items = _hydrate_checkin_rows(db, results, scoped_project_ids=scoped_project_ids)
 
     return PaginatedTeamCheckIns(
@@ -490,7 +329,9 @@ def _build_paginated_checkins(db: Session, base_query, page: int, limit: int, kp
 # High-Performance Dashboard Insights for Admin, HR, PM, Team Leads
 # -------------------------------------------------------------------------
 
-_pm_scoped_emp_l1_cache = InMemoryTTLCache(ttl_seconds=60.0, max_size=500)
+_pm_scoped_emp_l1_cache = InMemoryTTLCache(
+    ttl_seconds=60.0, max_size=500, tables=("daily_sheets", "allocations", "employees", "main_projects", "sub_projects")
+)
 
 
 def _resolve_scoped_emp_ids_cached(db: Session, user: User) -> Optional[set[int]]:
@@ -715,8 +556,8 @@ def get_today_status(
 async def _notify_checkin_on_slack(employee_id: int, work_mode: str, checked_in_str: str) -> None:
     """Confirm a check-in on Slack. Runs after the response has been sent.
 
-    Defined as native `async def` so Starlette awaits it directly on the event loop,
-    borrowing ZERO threads from anyio.to_thread (leaving all 40 worker threads for HTTP requests).
+    `async def` so it borrows none of the 40 request threads. It therefore runs on the event
+    loop, so everything that blocks (DB as well as Slack) must go through asyncio.to_thread.
     Takes plain values rather than ORM objects: by the time a background task
     runs, the request's session is closed and its instances are detached. The
     short session opened here is closed before any Slack call, so no pooled
@@ -736,67 +577,83 @@ async def _notify_checkin_on_slack(employee_id: int, work_mode: str, checked_in_
 
     try:
         today = _get_ist_today()
-        db = SessionLocal()
-        try:
-            from app.models.daily_checkin import DailyCheckIn
-            from app.services.project_cache import get_project_names_batch, get_active_allocations_cached
+        def load():
+            db = SessionLocal()
+            try:
+                from app.models.daily_checkin import DailyCheckIn
+                from app.services.project_cache import get_project_names_batch, get_active_allocations_cached
 
-            emp_and_chk = (
-                db.query(
-                    Employee.name,
-                    Employee.email,
-                    Employee.slack_user_id,
-                    DailyCheckIn.mood,
-                    DailyCheckIn.lunch_preference,
-                    DailyCheckIn.tiffin_type,
-                    DailyCheckIn.office_floor,
-                    DailyCheckIn.project_ids,
+                emp_and_chk = (
+                    db.query(
+                        Employee.name,
+                        Employee.email,
+                        Employee.slack_user_id,
+                        DailyCheckIn.mood,
+                        DailyCheckIn.lunch_preference,
+                        DailyCheckIn.tiffin_type,
+                        DailyCheckIn.office_floor,
+                        DailyCheckIn.project_ids,
+                    )
+                    .join(DailyCheckIn, (DailyCheckIn.employee_id == Employee.id) & (DailyCheckIn.checkin_date == today))
+                    .filter(Employee.id == employee_id)
+                    .first()
                 )
-                .join(DailyCheckIn, (DailyCheckIn.employee_id == Employee.id) & (DailyCheckIn.checkin_date == today))
-                .filter(Employee.id == employee_id)
-                .first()
+                if not emp_and_chk:
+                    emp = db.query(Employee.name, Employee.email, Employee.slack_user_id).filter(Employee.id == employee_id).first()
+                    if not emp:
+                        return None
+                    employee_name, employee_email, slack_id = emp[0], emp[1], emp[2]
+                    mood, lunch_pref, tiffin_type, office_floor = None, None, None, None
+                    permanent_projects, temporary_projects = [], []
+                else:
+                    employee_name = emp_and_chk[0]
+                    employee_email = emp_and_chk[1]
+                    slack_id = emp_and_chk[2]
+                    mood = emp_and_chk[3]
+                    lunch_pref = emp_and_chk[4]
+                    tiffin_type = emp_and_chk[5]
+                    office_floor = emp_and_chk[6]
+                    raw_project_ids = emp_and_chk[7] or []
+
+                    active_alloc_ids = get_active_allocations_cached(db, employee_id)
+                    numeric_pids: list[int] = []
+                    seen_pids = set()
+                    for p in raw_project_ids:
+                        try:
+                            pid_int = int(p)
+                            if pid_int not in seen_pids:
+                                seen_pids.add(pid_int)
+                                numeric_pids.append(pid_int)
+                        except (ValueError, TypeError):
+                            pass
+
+                    project_names_map = get_project_names_batch(db, numeric_pids)
+
+                    permanent_projects = [
+                        project_names_map[p] for p in numeric_pids if p in active_alloc_ids and p in project_names_map
+                    ]
+                    temporary_projects = [
+                        project_names_map[p] for p in numeric_pids if p not in active_alloc_ids and p in project_names_map
+                    ]
+                    if any(str(p).lower() == "other" for p in raw_project_ids):
+                        temporary_projects.append("Other")
+            finally:
+                db.close()
+            return (
+                employee_name, employee_email, slack_id, mood, lunch_pref, tiffin_type,
+                office_floor, permanent_projects, temporary_projects,
             )
-            if not emp_and_chk:
-                emp = db.query(Employee.name, Employee.email, Employee.slack_user_id).filter(Employee.id == employee_id).first()
-                if not emp:
-                    return
-                employee_name, employee_email, slack_id = emp[0], emp[1], emp[2]
-                mood, lunch_pref, tiffin_type, office_floor = None, None, None, None
-                permanent_projects, temporary_projects = [], []
-            else:
-                employee_name = emp_and_chk[0]
-                employee_email = emp_and_chk[1]
-                slack_id = emp_and_chk[2]
-                mood = emp_and_chk[3]
-                lunch_pref = emp_and_chk[4]
-                tiffin_type = emp_and_chk[5]
-                office_floor = emp_and_chk[6]
-                raw_project_ids = emp_and_chk[7] or []
 
-                active_alloc_ids = get_active_allocations_cached(db, employee_id)
-                numeric_pids: list[int] = []
-                seen_pids = set()
-                for p in raw_project_ids:
-                    try:
-                        pid_int = int(p)
-                        if pid_int not in seen_pids:
-                            seen_pids.add(pid_int)
-                            numeric_pids.append(pid_int)
-                    except (ValueError, TypeError):
-                        pass
-
-                project_names_map = get_project_names_batch(db, numeric_pids)
-
-                permanent_projects = [
-                    project_names_map[p] for p in numeric_pids if p in active_alloc_ids and p in project_names_map
-                ]
-                temporary_projects = [
-                    project_names_map[p] for p in numeric_pids if p not in active_alloc_ids and p in project_names_map
-                ]
-                if any(str(p).lower() == "other" for p in raw_project_ids):
-                    temporary_projects.append("Other")
-        finally:
-            db.close()
+        # Off the event loop: with the pool exhausted, a checkout can wait DB_POOL_TIMEOUT
+        # seconds, and waiting here would freeze every request, including the ones that
+        # need the loop in order to finish and give their connection back.
+        loaded = await asyncio.to_thread(load)
+        if loaded is None:
+            return
+        (
+            employee_name, employee_email, slack_id, mood, lunch_pref, tiffin_type,
+            office_floor, permanent_projects, temporary_projects,
+        ) = loaded
 
         if not slack_id:
             # First check-in for this employee: resolve the Slack id with no
@@ -810,14 +667,18 @@ async def _notify_checkin_on_slack(employee_id: int, work_mode: str, checked_in_
                 return
             if not slack_id:
                 return
-            db = SessionLocal()
-            try:
-                db.query(Employee).filter(Employee.id == employee_id).update(
-                    {"slack_user_id": slack_id}
-                )
-                db.commit()
-            finally:
-                db.close()
+
+            def save_slack_id():
+                db = SessionLocal()
+                try:
+                    db.query(Employee).filter(Employee.id == employee_id).update(
+                        {"slack_user_id": slack_id}
+                    )
+                    db.commit()
+                finally:
+                    db.close()
+
+            await asyncio.to_thread(save_slack_id)
 
         # No DB session is held from here on — these are Slack round trips executed
         # in detached worker threads via asyncio.to_thread to release AnyIO worker threads.
@@ -1007,8 +868,6 @@ def submit_checkin(
     except Exception as exc:
         logger.warning(f"Error syncing allocations from checkin: {exc}")
 
-    invalidate_my_projects_cache(employee_id)
-    invalidate_checkin_pulse_cache(today, tabs=["overview", "timing"])
     return response
 
 
@@ -1067,7 +926,7 @@ def submit_checkout(
     db.commit()
     return response
 
-@router.get("/team-today", response_model=PaginatedTeamCheckIns)
+@cached_get(router, "/team-today", ttl=15, response_model=PaginatedTeamCheckIns)
 def get_team_today(
     page: int = 1,
     limit: int = 50,
@@ -1097,7 +956,7 @@ def get_team_today(
     allocs = db.query(Allocation.employee_id).filter(
         Allocation.sub_project_id.in_(scoped_project_ids), 
         Allocation.is_active == True
-    ).all()
+    ).distinct().all()
     allocated_emp_ids = {a.employee_id for a in allocs if a.employee_id}
 
     all_today_checkins = db.query(
@@ -1225,9 +1084,6 @@ def get_team_today(
     query = _apply_time_filter(query, time_filter, time_from, time_to, today)
         
     res = _build_paginated_checkins(db, query, page, limit, kpis, scoped_project_ids, sort_pending_priority=sort_pending_priority)
-    t4 = time.time()
-    
-    print(f"PROFILE team_today: scope={t1-t0:.3f}s setup={t2-t1:.3f}s kpis={t3-t2:.3f}s build={t4-t3:.3f}s TOTAL={t4-t0:.3f}s")
     return res
 
 
@@ -1320,6 +1176,9 @@ def _build_admin_checkins_query(
     query = db.query(Employee, DailyCheckIn).outerjoin(
         DailyCheckIn,
         (Employee.id == DailyCheckIn.employee_id) & (DailyCheckIn.checkin_date == today),
+    ).options(
+        # Never load the salary, bank and identity columns for a list of names.
+        load_only(Employee.id, Employee.name, Employee.avatar_url, Employee.designation)
     ).filter(Employee.status == "active")
 
     if search:
@@ -1492,7 +1351,7 @@ def export_admin_checkins_excel(
     return run_single_flight_export(flight_key, _produce)
 
 
-@router.get("/admin/paginated", response_model=PaginatedTeamCheckIns)
+@cached_get(router, "/admin/paginated", ttl=15, response_model=PaginatedTeamCheckIns)
 def get_admin_checkins_paginated(
     page: int = 1,
     limit: int = 50,
@@ -1511,7 +1370,7 @@ def get_admin_checkins_paginated(
 ):
     today = _get_ist_today()
     
-    total_active = db.query(Employee).filter(Employee.status == "active").count()
+    total_active = db.query(func.count(Employee.id)).filter(Employee.status == "active").scalar() or 0
     
     checked_in_records = db.query(
         DailyCheckIn.employee_id, 
@@ -1520,13 +1379,13 @@ def get_admin_checkins_paginated(
         DailyCheckIn.checked_out_at,
         DailyCheckIn.office_floor,
         DailyCheckIn.lunch_preference,
-        DailyCheckIn.mood
+        DailyCheckIn.mood,
+        DailyCheckIn.pm_confirmed_at,
     ).join(Employee, DailyCheckIn.employee_id == Employee.id).filter(Employee.status == "active", DailyCheckIn.checkin_date == today).all()
     checked_in_active = len(checked_in_records)
     wfo_active = sum(1 for c in checked_in_records if c.work_mode == "WFO")
     wfh_active = sum(1 for c in checked_in_records if c.work_mode == "WFH")
-    
-    confirmed_active = db.query(DailyCheckIn.employee_id).join(Employee, DailyCheckIn.employee_id == Employee.id).filter(Employee.status == "active", DailyCheckIn.checkin_date == today, DailyCheckIn.pm_confirmed_at.isnot(None)).count()
+    confirmed_active = sum(1 for c in checked_in_records if c.pm_confirmed_at is not None)
     
     from datetime import time as dtime
     from datetime import timezone
@@ -1824,14 +1683,29 @@ def _get_matrix_data(
     if search and search.strip():
         emp_query = emp_query.filter(Employee.name.ilike(f"%{search.strip()}%"))
 
-    total = emp_query.count()
-    total_pages = math.ceil(total / limit) if total > 0 else 0
-    emps = (
-        emp_query.order_by(Employee.name.asc(), Employee.id.asc())
-        .offset((page - 1) * limit)
-        .limit(limit)
-        .all()
-    )
+    if page == 1:
+        peek = (
+            emp_query.order_by(Employee.name.asc(), Employee.id.asc())
+            .limit(limit + 1)
+            .all()
+        )
+        if len(peek) <= limit:
+            emps = peek
+            total = len(emps)
+            total_pages = 1 if total > 0 else 0
+        else:
+            emps = peek[:limit]
+            total = emp_query.count()
+            total_pages = math.ceil(total / limit) if total > 0 else 0
+    else:
+        total = emp_query.count()
+        total_pages = math.ceil(total / limit) if total > 0 else 0
+        emps = (
+            emp_query.order_by(Employee.name.asc(), Employee.id.asc())
+            .offset((page - 1) * limit)
+            .limit(limit)
+            .all()
+        )
 
     if not emps:
         return MatrixResponse(
@@ -1894,6 +1768,10 @@ def _get_matrix_data(
                             raw_checkins[(eid, int(dstr))] = info
             loaded_from_view = True
         except Exception:
+            try:
+                db.rollback()
+            except Exception:
+                pass
             loaded_from_view = False
 
         if not loaded_from_view:
@@ -1966,7 +1844,7 @@ def _get_matrix_data(
     )
 
 
-@router.get("/team/matrix", response_model=MatrixResponse)
+@cached_get(router, "/team/matrix", ttl=30, response_model=MatrixResponse)
 def get_team_matrix(
     month_year: str,
     page: int = 1,
@@ -1997,7 +1875,7 @@ def get_team_matrix(
     return _get_matrix_data(db, month_year, emp_ids, page=page, limit=limit, search=search)
 
 
-@router.get("/admin/matrix", response_model=MatrixResponse)
+@cached_get(router, "/admin/matrix", ttl=30, response_model=MatrixResponse)
 def get_admin_matrix(
     month_year: str,
     page: int = 1,
@@ -2011,7 +1889,10 @@ def get_admin_matrix(
 
 from datetime import timedelta
 
-@router.get("/admin/sentiment-analytics")
+from datetime import date as _date
+
+
+@cached_get(router, "/admin/sentiment-analytics", ttl=30)
 def get_admin_sentiment_analytics(
     target_date: Optional[str] = None,
     date_range: Optional[str] = "today",
@@ -2099,7 +1980,12 @@ def get_admin_sentiment_analytics(
     work_modes_list = [m.strip() for m in work_mode.split(",") if m.strip()] if work_mode else []
 
     # Map employee details and project names
-    emp_objects = {e.id: e for e in db.query(Employee).filter(Employee.id.in_(active_emp_ids)).all()}
+    emp_objects = {
+        e.id: e
+        for e in db.query(Employee.id, Employee.name, Employee.avatar_url, Employee.designation)
+        .filter(Employee.id.in_(active_emp_ids))
+        .all()
+    }
     all_projects = {p.id: p.name for p in db.query(Project.id, Project.name).all()}
     
     allocs = db.query(Allocation.employee_id, Project.name).join(Project, Allocation.sub_project_id == Project.id).filter(
@@ -2109,20 +1995,35 @@ def get_admin_sentiment_analytics(
     for eid, pname in allocs:
         emp_alloc_projects.setdefault(eid, set()).add(pname)
 
-    # Base query helper
-    def build_checkin_query(start_d, end_d):
-        q = db.query(DailyCheckIn).filter(
+    def scoped_checkins(query, start_d, end_d):
+        query = query.filter(
             DailyCheckIn.checkin_date >= start_d,
             DailyCheckIn.checkin_date <= end_d,
             DailyCheckIn.employee_id.in_(active_emp_ids),
-            DailyCheckIn.mood.isnot(None)
+            DailyCheckIn.mood.isnot(None),
         )
-        if work_modes_list:
-            q = q.filter(DailyCheckIn.work_mode.in_(work_modes_list))
-        return q
+        return query.filter(DailyCheckIn.work_mode.in_(work_modes_list)) if work_modes_list else query
+
+    # Everything beyond the selected day is only ever counted, so let Postgres count it once
+    # per (date, mood) and derive the week, month and year from that.
+    year_start, year_end = _date(t_date.year, 1, 1), _date(t_date.year, 12, 31)
+    mood_counts = [
+        (day, (mood or "").lower(), count)
+        for day, mood, count in scoped_checkins(
+            db.query(DailyCheckIn.checkin_date, DailyCheckIn.mood, func.count()),
+            min(year_start, t_date - timedelta(days=6)),
+            year_end,
+        ).group_by(DailyCheckIn.checkin_date, DailyCheckIn.mood)
+    ]
+
+    def counts_between(start_d, end_d):
+        return [row for row in mood_counts if start_d <= row[0] <= end_d]
 
     # 1. DAILY ANALYTICS (for t_date)
-    daily_records = build_checkin_query(t_date, t_date).all()
+    daily_records = scoped_checkins(
+        db.query(DailyCheckIn.employee_id, DailyCheckIn.mood, DailyCheckIn.work_mode, DailyCheckIn.project_ids),
+        t_date, t_date,
+    ).all()
 
     daily_dist = {"great": 0, "okay": 0, "low": 0, "stressed": 0}
     daily_wfo = {"great": 0, "okay": 0, "low": 0, "stressed": 0}
@@ -2165,15 +2066,15 @@ def get_admin_sentiment_analytics(
 
     # Daily positivity delta vs yesterday
     yesterday = t_date - timedelta(days=1)
-    yesterday_records = build_checkin_query(yesterday, yesterday).all()
-    prev_tot = len(yesterday_records)
-    prev_pos = sum(1 for r in yesterday_records if (r.mood or "").lower() in ["great", "okay"])
+    yesterday_counts = counts_between(yesterday, yesterday)
+    prev_tot = sum(count for _, _, count in yesterday_counts)
+    prev_pos = sum(count for _, mood, count in yesterday_counts if mood in ("great", "okay"))
     prev_positivity = round((prev_pos / prev_tot * 100), 1) if prev_tot > 0 else 0.0
     daily_delta = round(daily_positivity_index - prev_positivity, 1)
 
     # 2. WEEKLY ANALYTICS (7 days ending on t_date)
     week_start = t_date - timedelta(days=6)
-    weekly_records = build_checkin_query(week_start, t_date).all()
+    weekly_counts = counts_between(week_start, t_date)
 
     weekly_dist = {"great": 0, "okay": 0, "low": 0, "stressed": 0}
     weekly_by_date = {}
@@ -2194,14 +2095,13 @@ def get_admin_sentiment_analytics(
             "positivity_index": 0.0
         }
 
-    for r in weekly_records:
-        m = (r.mood or "").lower()
+    for day, m, count in weekly_counts:
         if m in weekly_dist:
-            weekly_dist[m] += 1
-            d_str = r.checkin_date.strftime("%Y-%m-%d")
+            weekly_dist[m] += count
+            d_str = day.strftime("%Y-%m-%d")
             if d_str in weekly_by_date:
-                weekly_by_date[d_str][m] += 1
-                weekly_by_date[d_str]["total"] += 1
+                weekly_by_date[d_str][m] += count
+                weekly_by_date[d_str]["total"] += count
 
     for d_str, item in weekly_by_date.items():
         tot = item["total"]
@@ -2219,7 +2119,7 @@ def get_admin_sentiment_analytics(
     month_start = date(t_date.year, t_date.month, 1)
     month_end = date(t_date.year, t_date.month, days_in_month)
 
-    monthly_records = build_checkin_query(month_start, month_end).all()
+    monthly_counts = counts_between(month_start, month_end)
 
     monthly_dist = {"great": 0, "okay": 0, "low": 0, "stressed": 0}
     monthly_by_date = {}
@@ -2239,14 +2139,13 @@ def get_admin_sentiment_analytics(
             "positivity_index": 0.0
         }
 
-    for r in monthly_records:
-        m = (r.mood or "").lower()
+    for day, m, count in monthly_counts:
         if m in monthly_dist:
-            monthly_dist[m] += 1
-            d_str = r.checkin_date.strftime("%Y-%m-%d")
+            monthly_dist[m] += count
+            d_str = day.strftime("%Y-%m-%d")
             if d_str in monthly_by_date:
-                monthly_by_date[d_str][m] += 1
-                monthly_by_date[d_str]["total"] += 1
+                monthly_by_date[d_str][m] += count
+                monthly_by_date[d_str]["total"] += count
 
     for d_str, item in monthly_by_date.items():
         tot = item["total"]
@@ -2259,9 +2158,7 @@ def get_admin_sentiment_analytics(
     monthly_trends = list(monthly_by_date.values())
 
     # 4. ANNUAL / YEARLY ANALYTICS (Calendar year of t_date)
-    year_start = date(t_date.year, 1, 1)
-    year_end = date(t_date.year, 12, 31)
-    yearly_records = build_checkin_query(year_start, year_end).all()
+    yearly_counts = counts_between(year_start, year_end)
 
     yearly_dist = {"great": 0, "okay": 0, "low": 0, "stressed": 0}
     yearly_by_month = {}
@@ -2281,14 +2178,13 @@ def get_admin_sentiment_analytics(
             "positivity_index": 0.0
         }
 
-    for r in yearly_records:
-        m = (r.mood or "").lower()
+    for day, m, count in yearly_counts:
         if m in yearly_dist:
-            yearly_dist[m] += 1
-            m_key = r.checkin_date.strftime("%Y-%m")
+            yearly_dist[m] += count
+            m_key = day.strftime("%Y-%m")
             if m_key in yearly_by_month:
-                yearly_by_month[m_key][m] += 1
-                yearly_by_month[m_key]["total"] += 1
+                yearly_by_month[m_key][m] += count
+                yearly_by_month[m_key]["total"] += count
 
     for m_key, item in yearly_by_month.items():
         tot = item["total"]

@@ -36,7 +36,7 @@ CANTEEN_DEFAULT_MANAGERS = {"jadhavashish061@gmail.com"}
 CANTEEN_MANAGERS_SETTING_KEY = "canteen_manager_emails"
 
 # Zero-DB Connection L1 Cache for authorized canteen managers (5-min TTL)
-canteen_managers_l1_cache = InMemoryTTLCache(ttl_seconds=300.0, max_size=10)
+canteen_managers_l1_cache = InMemoryTTLCache(ttl_seconds=300.0, max_size=10, tables=("company_settings",))
 
 
 def get_canteen_authorized_emails(db: Optional[Session] = None) -> set:
@@ -76,7 +76,7 @@ def require_canteen_manager(
 
 
 # Tier 1: In-process RAM TTL Cache (0.001 ms, protects Redis during 10 AM rush)
-canteen_menu_l1_cache = InMemoryTTLCache(ttl_seconds=60.0, max_size=10)
+canteen_menu_l1_cache = InMemoryTTLCache(ttl_seconds=60.0, max_size=10, tables=("company_settings",))
 
 
 def _is_secret(key: str) -> bool:
@@ -338,21 +338,6 @@ def upsert_setting(
     db.commit()
     db.refresh(setting)
 
-    # Invalidate in-memory IP policy cache immediately
-    if key in ("checkin_ip_list", "checkin_ip_restriction_enabled"):
-        try:
-            from app.api.checkins import invalidate_checkin_ip_cache
-            invalidate_checkin_ip_cache()
-        except Exception as exc:
-            logger.warning(f"Failed to invalidate checkin IP cache: {exc}")
-
-    if key == "weekly_comp_hourly_rate":
-        try:
-            from app.services.weekly_compensation_service import invalidate_weekly_comp_rate_cache
-            invalidate_weekly_comp_rate_cache()
-        except Exception as exc:
-            logger.warning(f"Failed to invalidate weekly comp rate cache: {exc}")
-
     return setting
 
 
@@ -388,20 +373,5 @@ def delete_setting(
 
     db.delete(setting)
     db.commit()
-
-    # Invalidate in-memory IP policy cache immediately
-    if key in ("checkin_ip_list", "checkin_ip_restriction_enabled"):
-        try:
-            from app.api.checkins import invalidate_checkin_ip_cache
-            invalidate_checkin_ip_cache()
-        except Exception as exc:
-            logger.warning(f"Failed to invalidate checkin IP cache: {exc}")
-
-    if key == "weekly_comp_hourly_rate":
-        try:
-            from app.services.weekly_compensation_service import invalidate_weekly_comp_rate_cache
-            invalidate_weekly_comp_rate_cache()
-        except Exception as exc:
-            logger.warning(f"Failed to invalidate weekly comp rate cache: {exc}")
 
     return {"message": f"Setting '{key}' deleted successfully"}
