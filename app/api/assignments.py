@@ -185,8 +185,8 @@ def list_assignments(
         return []
 
     query = db.query(Assignment).options(
-        joinedload(Assignment.cluster),
-        joinedload(Assignment.assessment).defer(Assessment.test_config),
+        joinedload(Assignment.cluster).load_only(Cluster.id, Cluster.name),
+        joinedload(Assignment.assessment).load_only(Assessment.id, Assessment.title),
     )
     if cluster_id:
         query = query.filter(Assignment.cluster_id == cluster_id)

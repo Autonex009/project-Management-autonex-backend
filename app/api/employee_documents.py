@@ -137,7 +137,7 @@ def list_employee_documents(
 # ── POST /api/employees/{id}/documents/upload ─────────────────────────────────
 
 @router.post("/{employee_id}/documents/upload")
-async def upload_employee_document(
+def upload_employee_document(
     employee_id: int,
     doc_type: str = Form(...),
     file: UploadFile = File(...),
@@ -170,7 +170,7 @@ async def upload_employee_document(
     next_version = (latest.version + 1) if latest else 1
 
     # Read file bytes
-    file_bytes = await file.read()
+    file_bytes = file.file.read()
     if not file_bytes:
         raise HTTPException(status_code=400, detail="Uploaded file is empty")
 

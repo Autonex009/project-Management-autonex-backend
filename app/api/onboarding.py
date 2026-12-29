@@ -489,7 +489,7 @@ def delete_section(
 # ── Excel Import / Templates ──────────────────────────────────────────
 
 @router.post("/modules/{module_id}/sections/{section_id}/import-questions")
-async def import_quiz_questions(
+def import_quiz_questions(
     module_id: int,
     section_id: int,
     file: UploadFile = File(...),
@@ -500,7 +500,7 @@ async def import_quiz_questions(
     if not OPENPYXL_AVAILABLE:
         raise HTTPException(status_code=501, detail="Excel library (openpyxl) is not installed on the server.")
 
-    content = await file.read()
+    content = file.file.read()
     try:
         wb = openpyxl.load_workbook(io.BytesIO(content), data_only=True)
     except Exception as exc:

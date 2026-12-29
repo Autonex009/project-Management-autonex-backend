@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session
 logger = logging.getLogger(__name__)
 
 from app.db.database import get_db
+from app.services.view_cache import cached_get
 from app.models.onboarding_pipeline import OnboardingPipeline
 from app.models.user import User
 from app.models.employee import Employee
@@ -32,6 +33,7 @@ from app.schemas.onboarding_pipeline import (
     PipelineResponse,
 )
 from app.services.auth_service import get_current_user
+from app.services.cache_sync import token as cache_token
 from app.utils.business_time import calculate_business_days
 from app.services.email_service import (
     try_send_evaluation_passed_email,
@@ -49,6 +51,7 @@ router = APIRouter(
 
 _CACHED_TRAINING_SHEET_ID: Optional[int] = None
 _CACHED_TRAINING_SHEET_TIME: float = 0
+_CACHED_TRAINING_SHEET_VERSION: Optional[str] = None
 _CACHE_TTL_SECONDS: float = 300.0  # 5 minutes
 
 
@@ -61,8 +64,11 @@ def clear_training_sheet_cache() -> None:
 
 def _get_active_training_sheet_id(db: Session) -> Optional[int]:
     """Dynamically resolve the active Training daily sheet ID with in-memory TTL caching."""
-    global _CACHED_TRAINING_SHEET_ID, _CACHED_TRAINING_SHEET_TIME
+    global _CACHED_TRAINING_SHEET_ID, _CACHED_TRAINING_SHEET_TIME, _CACHED_TRAINING_SHEET_VERSION
     now = time.time()
+    version = cache_token("daily_sheets")
+    if version != _CACHED_TRAINING_SHEET_VERSION:
+        _CACHED_TRAINING_SHEET_ID, _CACHED_TRAINING_SHEET_VERSION = None, version
     if _CACHED_TRAINING_SHEET_ID and (now - _CACHED_TRAINING_SHEET_TIME < _CACHE_TTL_SECONDS):
         return _CACHED_TRAINING_SHEET_ID
 
@@ -489,7 +495,7 @@ def confirm_onboarding(
     return _enrich_pipeline_record(record, db)
 
 
-@router.get("", response_model=List[PipelineResponse])
+@cached_get(router, "", response_model=List[PipelineResponse])
 def list_pipeline(
     status_filter: str = None,
     db: Session = Depends(get_db, scope="function"),
@@ -507,7 +513,7 @@ def list_pipeline(
     return _enrich_pipeline_records_bulk(records, db)
 
 
-@router.get("/my-status")
+@cached_get(router, "/my-status")
 def my_pipeline_status(
     db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),

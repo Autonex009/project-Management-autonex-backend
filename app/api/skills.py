@@ -1,6 +1,11 @@
 from fastapi import APIRouter, Depends, HTTPException, Request
 from app.services.auth_service import get_current_user
+from app.services.view_cache import cached_get
 from app.services import audit_service
+from app.services.project_cache import (
+    InMemoryTTLCache,
+    fetch_l1_l2_single_flight,
+)
 from app.models.user import User
 from sqlalchemy.orm import Session
 from typing import List
@@ -12,44 +17,59 @@ from app.seed_skills import ALLOWED_SKILLS, seed_skills
 
 router = APIRouter(prefix="/api/skills", tags=["skills"], dependencies=[Depends(get_current_user)])
 
+_skills_summary_cache = InMemoryTTLCache(ttl_seconds=60.0, max_size=10)
 
-@router.get("", response_model=List[Skill])
+
+@cached_get(router, "", response_model=List[Skill])
 def get_skills(db: Session = Depends(get_db, scope="function")):
     """Get all skills"""
-    skills = skill_crud.get_all_skills(db)
-    return [skill for skill in skills if skill.name in ALLOWED_SKILLS]
+    return [s for s in skill_crud.get_all_skills(db) if s.name in ALLOWED_SKILLS]
 
 
-@router.get("/summary")
+@cached_get(router, "/summary")
 def get_skills_summary(db: Session = Depends(get_db, scope="function")):
     """Get manpower summary by skill"""
-    from collections import defaultdict
     from app.models.employee import Employee
     from app.models.allocation import Allocation
-    
-    employees = db.query(Employee).filter(Employee.status == "active").all()
-    allocations = db.query(Allocation).all()
-    allocated_employee_ids = {a.employee_id for a in allocations}
-    
-    skill_summary = defaultdict(lambda: {"total": 0, "allocated": 0, "available": 0})
-    
-    for emp in employees:
-        if emp.skills:
-            for skill in emp.skills:
-                skill_lower = skill.lower().strip()
-                skill_summary[skill_lower]["total"] += 1
-                
-                if emp.id in allocated_employee_ids:
-                    skill_summary[skill_lower]["allocated"] += 1
-                else:
-                    skill_summary[skill_lower]["available"] += 1
-    
-    return {
-        "skills": dict(skill_summary),
-        "total_active_employees": len(employees),
-        "total_allocated": len(allocated_employee_ids),
-        "total_available": len(employees) - len([e for e in employees if e.id in allocated_employee_ids])
-    }
+
+    def _compute():
+        from collections import defaultdict
+
+        employees = db.query(Employee.id, Employee.skills).filter(Employee.status == "active").all()
+        allocated_employee_ids = {
+            # Every allocation ever made, not only active ones: that is what this figure has
+            # always reported. Changing it is a product decision, not an optimisation.
+            r[0] for r in db.query(Allocation.employee_id).distinct().all()
+        }
+
+        skill_summary = defaultdict(lambda: {"total": 0, "allocated": 0, "available": 0})
+
+        for emp_id, emp_skills in employees:
+            if emp_skills:
+                for skill in emp_skills:
+                    skill_lower = skill.lower().strip()
+                    skill_summary[skill_lower]["total"] += 1
+
+                    if emp_id in allocated_employee_ids:
+                        skill_summary[skill_lower]["allocated"] += 1
+                    else:
+                        skill_summary[skill_lower]["available"] += 1
+
+        return {
+            "skills": dict(skill_summary),
+            "total_active_employees": len(employees),
+            "total_allocated": len(allocated_employee_ids),
+            "total_available": len(employees) - len([1 for emp_id, _ in employees if emp_id in allocated_employee_ids])
+        }
+
+    return fetch_l1_l2_single_flight(
+        cache_key="cache:skills:summary",
+        l1_cache=_skills_summary_cache,
+        fetch_fn=_compute,
+        l1_ttl=60.0,
+        l2_ttl=120,
+        tables=("employees", "allocations"),
+    )
 
 
 @router.post("", response_model=Skill)

@@ -273,7 +273,7 @@ def create_guideline(
 
 
 @router.post("/upload", response_model=GuidelineResponse)
-async def upload_guideline(
+def upload_guideline(
     request: Request,
     file: UploadFile = File(...),
     title: Optional[str] = Form(None),
@@ -287,7 +287,7 @@ async def upload_guideline(
     if not original_name:
         raise HTTPException(status_code=400, detail="File name is required")
 
-    file_bytes = await file.read()
+    file_bytes = file.file.read()
     if not file_bytes:
         raise HTTPException(status_code=400, detail="Uploaded file is empty")
 
