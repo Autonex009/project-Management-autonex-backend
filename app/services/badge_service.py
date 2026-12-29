@@ -304,9 +304,13 @@ def award_weekly_badges(
     week_start: date,
     week_end: date,
     ranked_hours: List[dict],
+    target_employee_id: Optional[int] = None,
 ) -> int:
     """
     Award hrs_50_week + weekly_top_1/2/3 using the *true* global ranking.
+
+    With `target_employee_id`, only that person's hours badge is considered. Ranks belong to
+    the scheduled job: awarding them again after one person's sync could give two a "top 1".
     """
     # Expire everything that is no longer the previous week *before* awarding
     expire_due_badges(db)
@@ -319,6 +323,8 @@ def award_weekly_badges(
     for entry in ranked_hours:
         emp_id = entry.get("employee_id")
         hours = entry.get("hours", 0)
+        if target_employee_id is not None and emp_id != target_employee_id:
+            continue
         if emp_id and hours >= 50:
             if award_badge(
                 db,
@@ -333,6 +339,9 @@ def award_weekly_badges(
                 },
             ):
                 awarded += 1
+
+    if target_employee_id is not None:
+        return awarded
 
     # True top 1 / 2 / 3
     for rank, entry in enumerate(ranked_hours[:3], start=1):
@@ -366,9 +375,13 @@ def award_monthly_badges(
     month_start: date,
     month_end: date,
     ranked_hours: List[dict],
+    target_employee_id: Optional[int] = None,
 ) -> int:
     """
     Award hrs_200_month + monthly_top_1/2/3 using the *true* global ranking.
+
+    With `target_employee_id`, only that person's hours badge is considered. Ranks belong to
+    the scheduled job: awarding them again after one person's sync could give two a "top 1".
     """
     # Expire everything that is no longer the previous month *before* awarding
     expire_due_badges(db)
@@ -388,6 +401,8 @@ def award_monthly_badges(
     for entry in ranked_hours:
         emp_id = entry.get("employee_id")
         hours = entry.get("hours", 0)
+        if target_employee_id is not None and emp_id != target_employee_id:
+            continue
         if emp_id and hours >= 200:
             if award_badge(
                 db,
@@ -402,6 +417,9 @@ def award_monthly_badges(
                 },
             ):
                 awarded += 1
+
+    if target_employee_id is not None:
+        return awarded
 
     # True top 1 / 2 / 3
     for rank, entry in enumerate(ranked_hours[:3], start=1):
