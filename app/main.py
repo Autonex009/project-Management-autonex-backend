@@ -54,6 +54,7 @@ from app.api.slack import router as slack_router
 from app.api.checkins import router as checkins_router
 from app.api.onboarding_pipeline import router as onboarding_pipeline_router
 from app.api.employee_documents import router as employee_documents_router
+from app.warmup import tune_gc, warm_up
 from app.api.weekly_compensation import router as weekly_compensation_router
 from app.api.clusters import router as clusters_router
 from app.api.assignments import router as assignments_router
@@ -141,6 +142,9 @@ async def lifespan(app: FastAPI):
         start_scheduler()
     except Exception as e:
         logger.warning("Scheduler start skipped: %s", e)
+
+    await warm_up(app)
+    tune_gc()
     yield
 
     # --- TEARDOWN ---
@@ -232,45 +236,50 @@ app.add_middleware(
 # on this payload: 3.4x worst case (high-entropy values) up to 50x (uniform).
 # Responses below the threshold are passed through untouched, and clients that do
 # not send Accept-Encoding: gzip are unaffected, so this changes no API contract.
-app.add_middleware(GZipMiddleware, minimum_size=1000)
+# Level 5 rather than the default 9: about a fifth of the CPU for slightly larger bodies.
+app.add_middleware(GZipMiddleware, minimum_size=1000, compresslevel=5)
 
 # Registered last so it wraps the middleware above and times the full request.
 # No-ops on Vercel — see app/observability.py.
 setup_metrics(app)
 
-app.include_router(project_router)
-app.include_router(allocation_router)
-app.include_router(leave_router)
-app.include_router(employee_router)
-app.include_router(skills_router)
-app.include_router(vendors_router) 
+# Every request is compared with each route in turn, once here and once for the metrics, so the
+# routers that pages call most (and that hold the fewest routes) come first. Order is otherwise
+# free: tests/test_tail_latency.py checks that no route hides one in another router.
+app.include_router(notifications_router)
 app.include_router(auth_router)
+app.include_router(checkins_router)
+app.include_router(leave_router)
+app.include_router(analytics_me_router)
+app.include_router(skills_router)
+app.include_router(wfh_router)
+app.include_router(perf_evals_router)
+app.include_router(analytics_router)
+app.include_router(project_router)
+app.include_router(badges_router)
+app.include_router(employee_notes_router)
+app.include_router(allocation_router)
+app.include_router(employee_router)
+
+app.include_router(vendors_router)
 app.include_router(parent_projects_router)
 app.include_router(recommendations_router)
 app.include_router(sub_projects_router)
 app.include_router(guidelines_router)
 app.include_router(side_projects_api_router)
-app.include_router(notifications_router)
-app.include_router(wfh_router)
 app.include_router(signup_requests_router)
 app.include_router(referrals_router)
 app.include_router(referrals_external_router)
 app.include_router(payroll_router)
 app.include_router(performance_reviews_router)
-app.include_router(perf_evals_router)
 app.include_router(onboarding_router)
 app.include_router(company_settings_router)
 app.include_router(wifi_networks_router)
 app.include_router(hiring_sync_router)
 app.include_router(chat_router)
 app.include_router(encord_sync_router)
-app.include_router(analytics_router)
-app.include_router(analytics_me_router)
 app.include_router(audit_logs_router)
-app.include_router(employee_notes_router)
-app.include_router(badges_router)
 app.include_router(slack_router)
-app.include_router(checkins_router)
 app.include_router(onboarding_pipeline_router)
 app.include_router(employee_documents_router)
 app.include_router(weekly_compensation_router)

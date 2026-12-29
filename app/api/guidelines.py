@@ -14,6 +14,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.db.database import get_db
+from app.services.view_cache import cached_get
 from app.models.guideline import Guideline
 from app.models.user import User
 from app.services import audit_service
@@ -159,7 +160,7 @@ def list_guidelines_for_me(
     ]
 
 
-@router.get("", response_model=List[GuidelineResponse])
+@cached_get(router, "", response_model=List[GuidelineResponse])
 def list_guidelines(
     main_project_id: Optional[int] = None,
     sub_project_id: Optional[int] = None,
