@@ -7,6 +7,7 @@ from sqlalchemy import func, or_
 from typing import List
 
 from app.db.database import get_db
+from app.services.view_cache import cached_get
 from app.models.allocation import Allocation
 from app.models.parent_project import MainProject, ParentProject
 from app.models.project import SubProject, Project
@@ -87,7 +88,7 @@ def release_project_allocations(db: Session, parent_project_id: int) -> None:
     )
 
 
-@router.get("", response_model=List[ParentProjectResponse])
+@cached_get(router, "", response_model=List[ParentProjectResponse])
 def get_all_parent_projects(db: Session = Depends(get_db, scope="function")):
     """Get all parent projects with sub-project counts (optimized)."""
     parent_projects = db.query(ParentProject).order_by(ParentProject.created_at.desc()).all()

@@ -1107,6 +1107,7 @@ def _allocation_to_dict(
         "sub_project_name": sub_project.name if sub_project else None,
         "client": sub_project.client if sub_project else None,
         "project_type": sub_project.project_type if sub_project else None,
+        "project_status": sub_project.project_status if sub_project else None,
     }
 
 
@@ -1293,7 +1294,9 @@ def _batch_enrich_allocations(db: Session, allocations: list[Allocation]) -> lis
     ) if employee_ids else []
     projects = (
         db.query(SubProject)
-        .options(load_only(SubProject.id, SubProject.name, SubProject.client, SubProject.project_type))
+        .options(load_only(
+            SubProject.id, SubProject.name, SubProject.client, SubProject.project_type, SubProject.project_status,
+        ))
         .filter(SubProject.id.in_(project_ids))
         .all()
     ) if project_ids else []

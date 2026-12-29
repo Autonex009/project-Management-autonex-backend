@@ -611,7 +611,7 @@ def _approver_names(db: Session, leaves) -> dict:
     return {row[0]: row[1] for row in rows}
 
 
-@cached_get(router, "", response_model=List[LeaveSchema])
+@cached_get(router, "", shared=True, response_model=List[LeaveSchema])
 def get_all_leaves(
     employee_id: Optional[int] = None,
     start_date: Optional[date_type] = None,
@@ -635,7 +635,9 @@ def get_all_leaves(
                 emp = db.query(Employee).filter(Employee.id == employee_id).first()
                 if not emp or emp.email != current_user.email:
                     raise HTTPException(status_code=403, detail="Access denied")
-    query = db.query(Leave)
+    # Plain columns: this can be every leave on record, and building a tracked object for
+    # each row costs more than the query.
+    query = db.query(*Leave.__table__.columns)
     if employee_id:
         query = query.filter(Leave.employee_id == employee_id)
     if start_date:
@@ -849,7 +851,7 @@ def _leave_to_schema_with_name(leave: Leave, approver_names: dict, employee_name
 
 # ── NEW static routes – MUST come before /{leave_id} ───────────────────────
 
-@cached_get(router, "/page")
+@cached_get(router, "/page", shared=True)
 def get_leaves_page(
     page: int = Query(1, ge=1),
     page_size: int = Query(10, ge=1, le=100),
@@ -946,7 +948,7 @@ def get_leaves_page(
     }
 
 
-@cached_get(router, "/kpi")
+@cached_get(router, "/kpi", shared=True)
 def get_leaves_kpi(
     db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
