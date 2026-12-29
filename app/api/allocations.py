@@ -1,14 +1,14 @@
 import logging
 from fastapi import APIRouter, Depends, HTTPException, Request, Query, status, BackgroundTasks
 from app.services.auth_service import get_current_user, has_team_read, require_role
+from app.services.view_cache import cached_get
 from app.services import audit_service, project_scope
 from app.models.user import User
 from sqlalchemy import func
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only
 from typing import List, Optional
 from pydantic import BaseModel
 from app.services.project_scope import _as_int_set
-from app.services.project_cache import invalidate_my_projects_cache
 from app.constants.project_constants import ARCHIVED_STATUSES
 
 from app.db.database import get_db, SessionLocal
@@ -246,7 +246,7 @@ class BulkAllocationDeleteRequest(BaseModel):
     allocation_ids: list[int]
 
 
-@router.get("/page", response_model=AllocationsPageResponse)
+@cached_get(router, "/page", response_model=AllocationsPageResponse)
 def get_allocations_page(
     page: int = Query(1, ge=1),
     page_size: int = Query(10, ge=1, le=100),
@@ -262,7 +262,21 @@ def get_allocations_page(
     4. Sub-20ms DB connection holding time to protect the 14-connection Supabase pool.
     """
     auth_ids = project_scope.get_authorized_project_ids(db, current_user)
-    query = db.query(Project)
+    query = db.query(Project).options(
+        load_only(
+            Project.id,
+            Project.name,
+            Project.project_type,
+            Project.required_manpower,
+            Project.assigned_employee_ids,
+            Project.autonex_annotators,
+            Project.autonex_reviewers,
+            Project.others_count,
+            Project.developers_count,
+            Project.project_status,
+            Project.allocated_employees,
+        )
+    )
     if auth_ids is not None:
         query = query.filter(Project.id.in_(auth_ids))
 
@@ -325,6 +339,10 @@ def get_allocations_page(
     # Consolidated 1-round-trip JOIN for Allocations + Employees (for these 10 projects only)
     alloc_rows = (
         db.query(Allocation, Employee)
+        .options(
+            load_only(Allocation.id, Allocation.sub_project_id, Allocation.employee_id, Allocation.role_tags),
+            load_only(Employee.id, Employee.name, Employee.avatar_url, Employee.designation, Employee.work_model, Employee.status),
+        )
         .join(Employee, Employee.id == Allocation.employee_id)
         .filter(Allocation.sub_project_id.in_(page_pids), Allocation.is_active == True)
         .all()
@@ -342,7 +360,12 @@ def get_allocations_page(
         all_assigned_eids.update(_as_int_set(p.assigned_employee_ids))
     missing_pm_eids = all_assigned_eids - set(employee_map.keys())
     if missing_pm_eids:
-        for emp in db.query(Employee).filter(Employee.id.in_(missing_pm_eids)).all():
+        for emp in (
+            db.query(Employee)
+            .options(load_only(Employee.id, Employee.name, Employee.avatar_url, Employee.designation, Employee.work_model, Employee.status))
+            .filter(Employee.id.in_(missing_pm_eids))
+            .all()
+        ):
             employee_map[emp.id] = emp
 
     # Temp rosters strictly for these 10 visible projects
@@ -464,7 +487,7 @@ def _background_send_bulk_unallocation_notifications(
                 logger.warning("Failed to send bulk unallocation notification: %s", e)
 
 
-@router.get("/project/{project_id}/row", response_model=ProjectAllocationRow)
+@cached_get(router, "/project/{project_id}/row", response_model=ProjectAllocationRow)
 def get_project_allocation_row(
     project_id: int,
     db: Session = Depends(get_db, scope="function"),
@@ -568,8 +591,6 @@ def bulk_create_allocations(
             )
 
     sync_project_allocations(db, payload.project_id)
-    project_scope.invalidate_project_scope_cache()
-    invalidate_my_projects_cache()
     db.commit()
 
     created_ids = [a.id for a in created_allocations]
@@ -709,8 +730,6 @@ def bulk_delete_allocations(
             )
 
     sync_project_allocations(db, payload.project_id)
-    project_scope.invalidate_project_scope_cache()
-    invalidate_my_projects_cache()
     db.commit()
 
     actor_emp_id = current_user.employee_id if current_user else None
@@ -747,7 +766,7 @@ def bulk_delete_allocations(
     }
 
 
-@router.get("/project/{project_id}/detail", response_model=ProjectAllocationDetailResponse)
+@cached_get(router, "/project/{project_id}/detail", response_model=ProjectAllocationDetailResponse)
 def get_project_allocation_detail(
     project_id: int,
     db: Session = Depends(get_db, scope="function"),
@@ -756,7 +775,12 @@ def get_project_allocation_detail(
     """Full per-employee allocation list for ONE project. Fetched on demand
     (row expand / Create-Allocation modal / Edit modal) instead of every
     project's roster being present in memory on every page load."""
-    project = db.query(Project).filter(Project.id == project_id).first()
+    project = (
+        db.query(Project)
+        .options(load_only(Project.id, Project.name, Project.required_manpower, Project.assigned_employee_ids))
+        .filter(Project.id == project_id)
+        .first()
+    )
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
 
@@ -764,12 +788,22 @@ def get_project_allocation_detail(
         db, current_user, project, action="view this project's allocations"
     )
 
-    allocs = db.query(Allocation).filter(
-        Allocation.sub_project_id == project_id,
-        Allocation.is_active == True
-    ).all()
+    allocs = (
+        db.query(Allocation)
+        .options(load_only(Allocation.id, Allocation.employee_id, Allocation.sub_project_id, Allocation.total_daily_hours, Allocation.role_tags))
+        .filter(
+            Allocation.sub_project_id == project_id,
+            Allocation.is_active == True
+        )
+        .all()
+    )
     employee_ids = {a.employee_id for a in allocs} | set(project.assigned_employee_ids or [])
-    employees = db.query(Employee).filter(Employee.id.in_(employee_ids)).all() if employee_ids else []
+    employees = (
+        db.query(Employee)
+        .options(load_only(Employee.id, Employee.name, Employee.email, Employee.avatar_url, Employee.designation, Employee.work_model, Employee.status))
+        .filter(Employee.id.in_(employee_ids))
+        .all()
+    ) if employee_ids else []
     employee_map = {e.id: e for e in employees}
 
     pm_ids = set(_resolve_pm_ids(project, employee_map))
@@ -778,32 +812,45 @@ def get_project_allocation_detail(
     items = []
 
     today = date_cls.today()
-    leaves = db.query(Leave).filter(
-        Leave.employee_id.in_(employee_ids),
-        Leave.status == "approved",
-        Leave.start_date <= today,
-        Leave.end_date >= today
-    ).all() if employee_ids else []
-    on_leave_ids = {leave.employee_id for leave in leaves}
+    leaves = (
+        db.query(Leave.employee_id)
+        .filter(
+            Leave.employee_id.in_(employee_ids),
+            Leave.status == "approved",
+            Leave.start_date <= today,
+            Leave.end_date >= today
+        )
+        .all()
+    ) if employee_ids else []
+    on_leave_ids = {leave[0] for leave in leaves}
 
-    wfhs = db.query(WFHRequest).filter(
-        WFHRequest.employee_id.in_(employee_ids),
-        WFHRequest.status == "approved",
-        WFHRequest.wfh_date <= today,
-        (WFHRequest.end_date >= today) | (WFHRequest.end_date.is_(None))
-    ).all() if employee_ids else []
-    wfh_ids = {wfh.employee_id for wfh in wfhs}
+    wfhs = (
+        db.query(WFHRequest.employee_id)
+        .filter(
+            WFHRequest.employee_id.in_(employee_ids),
+            WFHRequest.status == "approved",
+            WFHRequest.wfh_date <= today,
+            (WFHRequest.end_date >= today) | (WFHRequest.end_date.is_(None))
+        )
+        .all()
+    ) if employee_ids else []
+    wfh_ids = {wfh[0] for wfh in wfhs}
 
     from app.models.daily_checkin import DailyCheckIn
-    checkins = db.query(DailyCheckIn).filter(
-        DailyCheckIn.employee_id.in_(employee_ids),
-        DailyCheckIn.checkin_date == today
-    ).order_by(DailyCheckIn.created_at.desc()).all() if employee_ids else []
+    checkins = (
+        db.query(DailyCheckIn.employee_id, DailyCheckIn.work_mode)
+        .filter(
+            DailyCheckIn.employee_id.in_(employee_ids),
+            DailyCheckIn.checkin_date == today
+        )
+        .order_by(DailyCheckIn.created_at.desc())
+        .all()
+    ) if employee_ids else []
     
     checkin_map = {}
-    for c in checkins:
-        if c.employee_id not in checkin_map:
-            checkin_map[c.employee_id] = c.work_mode
+    for emp_id, work_mode in checkins:
+        if emp_id not in checkin_map:
+            checkin_map[emp_id] = work_mode
 
     for a in allocs:
         emp = employee_map.get(a.employee_id)
@@ -1202,8 +1249,6 @@ def create_allocation(
     )
 
     db.commit()
-    project_scope.invalidate_project_scope_cache()
-    invalidate_my_projects_cache(allocation.employee_id)
     db.refresh(allocation)
 
     try:
@@ -1233,7 +1278,35 @@ def create_allocation(
     return response
 
 
-@router.get("/slim")
+def _batch_enrich_allocations(db: Session, allocations: list[Allocation]) -> list[dict]:
+    """Batch-load Employee and SubProject metadata in 2 column-projected queries (zero N+1)."""
+    if not allocations:
+        return []
+    employee_ids = list({a.employee_id for a in allocations if a.employee_id})
+    project_ids = list({a.sub_project_id for a in allocations if a.sub_project_id})
+
+    employees = (
+        db.query(Employee)
+        .options(load_only(Employee.id, Employee.name))
+        .filter(Employee.id.in_(employee_ids))
+        .all()
+    ) if employee_ids else []
+    projects = (
+        db.query(SubProject)
+        .options(load_only(SubProject.id, SubProject.name, SubProject.client, SubProject.project_type))
+        .filter(SubProject.id.in_(project_ids))
+        .all()
+    ) if project_ids else []
+
+    employee_map = {e.id: e for e in employees}
+    project_map = {p.id: p for p in projects}
+    return [
+        _allocation_to_dict(a, employee_map.get(a.employee_id), project_map.get(a.sub_project_id))
+        for a in allocations
+    ]
+
+
+@cached_get(router, "/slim")
 def get_allocations_slim(db: Session = Depends(get_db, scope="function")):
     """Ultra-lightweight endpoint for popovers and UI counting."""
     allocs = db.query(Allocation.id, Allocation.employee_id, Allocation.sub_project_id, Allocation.role_tags).filter(
@@ -1241,36 +1314,14 @@ def get_allocations_slim(db: Session = Depends(get_db, scope="function")):
     ).all()
     return [{"id": a[0], "employee_id": a[1], "sub_project_id": a[2], "role_tags": a[3]} for a in allocs]
 
-@router.get("", response_model=List[dict], dependencies=[Depends(require_role("admin", "pm"))])
+@cached_get(router, "", response_model=List[dict], dependencies=[Depends(require_role("admin", "pm"))])
 def get_allocations(db: Session = Depends(get_db, scope="function")):
     """Get all allocations with enriched data (optimized to avoid N+1 queries)."""
     allocations = db.query(Allocation).filter(Allocation.is_active == True).all()
-    
-    if not allocations:
-        return []
-    
-    # Pre-load all employees and projects in single queries (batch loading)
-    employee_ids = list(set(a.employee_id for a in allocations))
-    project_ids = list(set(a.sub_project_id for a in allocations))
-    
-    employees = db.query(Employee).filter(Employee.id.in_(employee_ids)).all()
-    projects = db.query(SubProject).filter(SubProject.id.in_(project_ids)).all()
-    
-    # Create lookup dictionaries for O(1) access
-    employee_map = {e.id: e for e in employees}
-    project_map = {p.id: p for p in projects}
-    
-    # Build response without additional queries
-    result = []
-    for allocation in allocations:
-        emp = employee_map.get(allocation.employee_id)
-        proj = project_map.get(allocation.sub_project_id)
-        result.append(_allocation_to_dict(allocation, emp, proj))
-    
-    return result
+    return _batch_enrich_allocations(db, allocations)
 
 
-@router.get("/employee-status", response_model=dict, dependencies=[Depends(require_role("admin", "pm"))])
+@cached_get(router, "/employee-status", response_model=dict, dependencies=[Depends(require_role("admin", "pm"))])
 def get_employee_allocation_status(
     active_only: bool = True,
     db: Session = Depends(get_db, scope="function")
@@ -1282,33 +1333,33 @@ def get_employee_allocation_status(
     return get_all_employees_allocation_status(db, active_only)
 
 
-@router.get("/by-project/{project_id}", response_model=List[dict], dependencies=[Depends(require_role("admin", "pm"))])
+@cached_get(router, "/by-project/{project_id}", response_model=List[dict], dependencies=[Depends(require_role("admin", "pm"))])
 def get_allocations_by_project(project_id: int, db: Session = Depends(get_db, scope="function")):
-    """Get all allocations for a specific project."""
+    """Get all allocations for a specific project (batched, zero N+1)."""
     allocations = db.query(Allocation).filter(
         Allocation.sub_project_id == project_id,
         Allocation.is_active == True
     ).all()
-    return [enrich_allocation_response(a, db) for a in allocations]
+    return _batch_enrich_allocations(db, allocations)
 
 
-@router.get("/by-employee/{employee_id}", response_model=List[dict])
+@cached_get(router, "/by-employee/{employee_id}", response_model=List[dict])
 def get_allocations_by_employee(
     employee_id: int,
     db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user)
 ):
-    """Get all allocations for a specific employee."""
+    """Get all allocations for a specific employee (batched, zero N+1)."""
     if not has_team_read(current_user):
         is_self = current_user.employee_id == employee_id
         if not is_self:
-            employee = db.query(Employee).filter(Employee.id == employee_id).first()
+            employee = db.query(Employee.id, Employee.email).filter(Employee.id == employee_id).first()
             if not employee or current_user.email != employee.email:
                 raise HTTPException(status_code=403, detail="Access denied")
     allocations = db.query(Allocation).filter(
         Allocation.employee_id == employee_id
     ).all()
-    return [enrich_allocation_response(a, db) for a in allocations]
+    return _batch_enrich_allocations(db, allocations)
 
 
 @router.put("/{allocation_id}", response_model=dict)
@@ -1564,8 +1615,6 @@ def update_allocation(
 
     db.commit()
     db.refresh(allocation)
-    project_scope.invalidate_project_scope_cache()
-    invalidate_my_projects_cache(allocation.employee_id)
 
     # If allocation was moved to a new project:
     # 1. Unallocation notification for old project
@@ -1798,7 +1847,5 @@ def delete_allocation(
     except Exception:
         pass
 
-    project_scope.invalidate_project_scope_cache()
-    invalidate_my_projects_cache(alloc_info.get("employee_id"))
     return {"message": "Allocation removed", "project_id": sub_project_id, "allocation_id": allocation_id}
 

@@ -790,6 +790,11 @@ def sync_dynamic_clusters_for_employee(db: Session, employee_id: int) -> None:
             )
             .all()
         )
+        existing_cluster_ids = {
+            cid for (cid,) in db.query(ClusterMember.cluster_id)
+            .filter(ClusterMember.employee_id == employee_id)
+            .all()
+        }
         for cl in dynamic_clusters:
             try:
                 with db.begin_nested():
@@ -798,17 +803,15 @@ def sync_dynamic_clusters_for_employee(db: Session, employee_id: int) -> None:
                         .filter(Employee.id == employee_id)
                         .first()
                     )
-                    existing = (
-                        db.query(ClusterMember)
-                        .filter_by(cluster_id=cl.id, employee_id=employee_id)
-                        .first()
-                    )
+                    existing = cl.id in existing_cluster_ids
                     if matches and not existing:
                         db.add(ClusterMember(cluster_id=cl.id, employee_id=employee_id))
                         db.flush()
+                        existing_cluster_ids.add(cl.id)
                         fan_out_cluster(db, cl, now=now, target_employee_id=employee_id)
                     elif not matches and existing:
                         remove_cluster_member(db, cl.id, employee_id)
+                        existing_cluster_ids.discard(cl.id)
             except Exception as e:
                 logger.error(
                     "Dynamic cluster sync error for cluster %s, employee %s: %s",

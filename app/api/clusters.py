@@ -47,7 +47,11 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/clusters", tags=["Clusters"])
 
 # Short-lived L1 cache for picker metadata (stores serialized JSON to guarantee copy isolation)
-_MEMBER_PICKER_CACHE = InMemoryTTLCache(ttl_seconds=30.0, max_size=16)
+_MEMBER_PICKER_CACHE = InMemoryTTLCache(
+    ttl_seconds=30.0,
+    max_size=16,
+    tables=("employees", "users", "allocations", "daily_sheets", "clusters", "cluster_members"),
+)
 
 
 def invalidate_member_picker_cache() -> None:
@@ -596,7 +600,6 @@ def add_cluster_members(
     )
 
     db.commit()
-    invalidate_member_picker_cache()
 
     total_members = (
         db.query(func.count(ClusterMember.employee_id))
@@ -656,7 +659,6 @@ def delete_cluster_member(
     )
 
     db.commit()
-    invalidate_member_picker_cache()
     return {
         "detail": "Member removed successfully.",
         "cluster": _build_cluster_response(db, cluster),
@@ -696,7 +698,6 @@ def remove_cluster_members_bulk_endpoint(
     )
 
     db.commit()
-    invalidate_member_picker_cache()
     return {
         "detail": f"Successfully removed {deleted_count} member(s).",
         "deleted_count": deleted_count,

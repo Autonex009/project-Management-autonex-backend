@@ -144,11 +144,19 @@ def verify_and_delete_refresh_token(token: str, db: Session) -> Optional[int]:
 
 import json
 import threading
+from app.services import cache_sync
 from app.services.project_cache import InMemoryTTLCache, get_redis_client
 
 # 5-minute RAM TTL cache for authenticated users to protect the 8-slot DB pool
-_user_auth_cache = InMemoryTTLCache(ttl_seconds=300.0, max_size=2000)
+_user_auth_cache = InMemoryTTLCache(
+    ttl_seconds=300.0, max_size=2000, tables=lambda user_id: cache_sync.owned("users", user_id)
+)
 _user_fetch_lock = threading.Lock()
+
+
+def _redis_user_key(user_id: int) -> str:
+    """Changes whenever this user's row does, so an outdated copy is never found again."""
+    return f"auth:user:{user_id}:{cache_sync.token(*cache_sync.owned('users', user_id))}"
 
 
 def _cache_user_in_redis(user: User) -> None:
@@ -172,7 +180,7 @@ def _cache_user_in_redis(user: User) -> None:
             "razorpay_email": getattr(user, "razorpay_email", None),
             "token_version": getattr(user, "token_version", 1),
         }
-        redis_client.set(f"auth:user:{user.id}", json.dumps(payload), ex=900)
+        redis_client.set(_redis_user_key(user.id), json.dumps(payload), ex=900)
     except Exception:
         pass
 
@@ -183,7 +191,7 @@ def _get_user_from_redis(user_id: int) -> Optional[User]:
     if not redis_client:
         return None
     try:
-        raw = redis_client.get(f"auth:user:{user_id}")
+        raw = redis_client.get(_redis_user_key(user_id))
         if raw:
             d = json.loads(raw)
             return User(
@@ -210,21 +218,6 @@ def cache_authenticated_user(user: User) -> None:
     """Pre-warm L1 RAM and L2 Redis when user logs in so initial page loads are instantaneous."""
     _user_auth_cache.set(user.id, _clone_user(user))
     _cache_user_in_redis(user)
-
-
-def invalidate_user_auth_cache(user_id: Optional[int] = None) -> None:
-    """Invalidate cached auth user in RAM and Redis."""
-    _user_auth_cache.invalidate(user_id)
-    redis_client = get_redis_client()
-    if redis_client:
-        try:
-            if user_id is not None:
-                redis_client.delete(f"auth:user:{user_id}")
-            else:
-                for k in redis_client.scan_iter("auth:user:*"):
-                    redis_client.delete(k)
-        except Exception:
-            pass
 
 
 def _clone_user(u: User) -> User:
@@ -291,6 +284,14 @@ def get_current_user(
     except ValueError:
         raise credentials_exception
 
+    # Taken before any read. If a commit changes this user meanwhile, what we read may predate
+    # it (a deactivation, a role change), so it must not go into the cache.
+    own_row = cache_sync.owned("users", user_id)
+    users_version = cache_sync.snapshot(own_row)
+
+    def still_current() -> bool:
+        return cache_sync.snapshot(own_row) == users_version
+
     # 1. Tier 1: Check L1 RAM (< 0.001 ms)
     cached_user = _user_auth_cache.get(user_id)
     if cached_user is not None:
@@ -299,7 +300,8 @@ def get_current_user(
         # 2. Tier 2: Check L2 Redis (~0.8 ms)
         redis_user = _get_user_from_redis(user_id)
         if redis_user is not None and redis_user.is_active:
-            _user_auth_cache.set(user_id, _clone_user(redis_user))
+            if still_current():
+                _user_auth_cache.set(user_id, _clone_user(redis_user))
             user = _clone_user(redis_user)
         else:
             # 3. Tier 3: PostgreSQL Database Fallback (Protected by Single-Flight Mutex)
@@ -312,8 +314,9 @@ def get_current_user(
                     user_record = db.query(User).filter(User.id == user_id).first()
                     if user_record is None or not user_record.is_active:
                         raise credentials_exception
-                    _user_auth_cache.set(user_id, _clone_user(user_record))
-                    _cache_user_in_redis(user_record)
+                    if still_current():
+                        _user_auth_cache.set(user_id, _clone_user(user_record))
+                        _cache_user_in_redis(user_record)
                     user = _clone_user(user_record)
 
     # Generation Counter Check (0.0001ms RAM fast path):

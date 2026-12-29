@@ -536,8 +536,6 @@ def reset_password(
     db.add(user)
     db.commit()
 
-    from app.services.auth_service import invalidate_user_auth_cache
-    invalidate_user_auth_cache(user_id)
 
     logger.info("[reset-password] Password reset successful for user id=%s email=%s", user_id, user.email)
     return MessageResponse(message="Password reset successful. You can now sign in with your new password.")
@@ -556,7 +554,7 @@ def logout(request: Request, db: Session = Depends(get_db, scope="function")):
     if access_token:
         try:
             from jose import jwt
-            from app.services.auth_service import SECRET_KEY, ALGORITHM, invalidate_user_auth_cache
+            from app.services.auth_service import SECRET_KEY, ALGORITHM
             # Decode without verifying expiration so logout succeeds even if token just expired
             payload = jwt.decode(access_token, SECRET_KEY, algorithms=[ALGORITHM], options={"verify_exp": False})
             sub = payload.get("sub")
@@ -567,7 +565,6 @@ def logout(request: Request, db: Session = Depends(get_db, scope="function")):
                     synchronize_session=False,
                 )
                 db.commit()
-                invalidate_user_auth_cache(user_id)
         except Exception as exc:
             logger.warning("[logout] Failed to bump token_version: %s", exc)
 
@@ -697,8 +694,6 @@ def change_password(
     db.commit()
     db.refresh(user)
 
-    from app.services.auth_service import invalidate_user_auth_cache
-    invalidate_user_auth_cache(user.id)
 
     logger.info("[change-password] User id=%s changed password successfully", user.id)
     return build_user_response(user, db)

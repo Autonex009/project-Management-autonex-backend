@@ -1,3 +1,4 @@
+import copy
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
@@ -17,10 +18,15 @@ from app.models.email_otp import EmailOtpVerification
 from app.services.email_service import try_send_otp_email
 from pydantic import BaseModel, EmailStr
 from sqlalchemy import func, or_
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only
+from app.services.project_cache import InMemoryTTLCache
+
+_admin_names_cache = InMemoryTTLCache(ttl_seconds=60.0, max_size=10, tables=("employees",))
 from sqlalchemy.exc import SQLAlchemyError
 
-from app.db.database import get_db
+from app.db.database import get_db, release_connection
+from app.utils.after_response import after_response
+from app.services.view_cache import cached_get
 from app.constants.leave_types import is_intern, is_intern_or_contractor
 from app.services.salary_crypto import encrypt_salary
 from app.models.allocation import Allocation
@@ -111,7 +117,7 @@ router = APIRouter(
     dependencies=[Depends(get_current_user)],
 )
 
-@router.get("/slim")
+@cached_get(router, "/slim")
 def get_employees_slim(
     status: Optional[str] = None,
     team_only: bool = False,
@@ -230,23 +236,27 @@ def _sync_employee_to_salary(
         if hasattr(Salary, "employee_id"):
             salary_record = db.query(Salary).filter(Salary.employee_id == employee.id).first()
 
-        # 2. Fall back to normalized name matching (old_name first, then current name)
+        # 2. Fall back to normalized name matching (column-projected, single-row load)
         if not salary_record:
-            all_salaries = db.query(Salary).all()
+            all_salaries = db.query(Salary.id, Salary.full_name).all()
             norm_old = " ".join((old_name or "").lower().split()) if old_name else None
             norm_curr = " ".join((employee.name or "").lower().split()) if employee.name else None
+            matched_sid = None
 
             if norm_old:
-                for s in all_salaries:
-                    if s.full_name and " ".join(s.full_name.lower().split()) == norm_old:
-                        salary_record = s
+                for sid, sname in all_salaries:
+                    if sname and " ".join(sname.lower().split()) == norm_old:
+                        matched_sid = sid
                         break
 
-            if not salary_record and norm_curr:
-                for s in all_salaries:
-                    if s.full_name and " ".join(s.full_name.lower().split()) == norm_curr:
-                        salary_record = s
+            if matched_sid is None and norm_curr:
+                for sid, sname in all_salaries:
+                    if sname and " ".join(sname.lower().split()) == norm_curr:
+                        matched_sid = sid
                         break
+
+            if matched_sid is not None:
+                salary_record = db.query(Salary).filter(Salary.id == matched_sid).first()
 
         if salary_record:
             # Bind foreign key
@@ -278,7 +288,6 @@ def _sync_employee_leadership_across_projects(db: Session, employee: Employee) -
     from app.models.allocation import Allocation
     from app.models.project import Project
     from app.services import project_scope
-    from app.services.project_cache import invalidate_my_projects_cache
     from app.api.allocations import sync_project_allocations, _is_team_lead
 
     # 1. Find all projects the employee is actively allocated to
@@ -290,14 +299,14 @@ def _sync_employee_leadership_across_projects(db: Session, employee: Employee) -
     ]
     affected_project_ids = set(alloc_project_ids)
 
-    # 2. Also find all projects where employee is in assigned_employee_ids
-    all_candidate_projects = db.query(Project).filter(
+    # 2. Also find all projects where employee is in assigned_employee_ids (column-projected)
+    all_candidate_projects = db.query(Project.id, Project.assigned_employee_ids).filter(
         Project.assigned_employee_ids.isnot(None)
     ).all()
-    for p in all_candidate_projects:
-        assigned_list = [int(x) for x in (p.assigned_employee_ids or []) if str(x).isdigit()]
+    for pid, assigned_raw in all_candidate_projects:
+        assigned_list = [int(x) for x in (assigned_raw or []) if str(x).isdigit()]
         if employee.id in assigned_list:
-            affected_project_ids.add(p.id)
+            affected_project_ids.add(pid)
 
     norm_desig = project_scope._normalise(employee.designation)
     is_pm_desig = (
@@ -319,10 +328,9 @@ def _sync_employee_leadership_across_projects(db: Session, employee: Employee) -
             tags.append("PM")
         a.role_tags = tags
 
-    for pid in affected_project_ids:
-        proj = db.query(Project).filter(Project.id == pid).first()
-        if not proj:
-            continue
+    affected = db.query(Project).filter(Project.id.in_(affected_project_ids)).all() if affected_project_ids else []
+    for proj in affected:
+        pid = proj.id
         cur_assigned = [int(x) for x in (proj.assigned_employee_ids or []) if str(x).isdigit()]
 
         if is_pm_desig and pid in alloc_project_ids and employee.id not in cur_assigned:
@@ -338,8 +346,6 @@ def _sync_employee_leadership_across_projects(db: Session, employee: Employee) -
         # Dynamically sync lead and manager counts and manpower
         sync_project_allocations(db, pid)
 
-    project_scope.invalidate_project_scope_cache()
-    invalidate_my_projects_cache(employee.id)
 
 
 def check_employee_access(employee: Employee, current_user: User):
@@ -350,11 +356,48 @@ def check_employee_access(employee: Employee, current_user: User):
         raise HTTPException(status_code=403, detail="Access denied")
 
 
+def _generate_letter(employee_id: int, doc_type: str, uploaded_by: Optional[int]) -> None:
+    """Background: create an offer letter. Opens its own session; the request's is closed."""
+    from app.db.database import SessionLocal
+
+    db = SessionLocal()
+    try:
+        _doc_svc.generate_document(
+            employee_id=employee_id, doc_type=doc_type, db=db, uploaded_by=uploaded_by
+        )
+    except Exception as exc:
+        db.rollback()
+        logger.warning("Auto-generation of %s failed for employee %s: %s", doc_type, employee_id, exc)
+    finally:
+        db.close()
+
+
+def _notify_promoted_to_fulltime(employee_id: int, name: str, designation: Optional[str]) -> None:
+    """Background: Slack DM to a newly full-time employee, with no connection held meanwhile."""
+    from app.db.database import SessionLocal
+
+    db = SessionLocal()
+    try:
+        employee = db.query(Employee).filter(Employee.id == employee_id).first()
+        slack_uid = employee and (
+            employee.slack_user_id or try_get_or_cache_employee_slack_user_id(db, employee)
+        )
+        release_connection(db)
+        try_notify_employee_promoted_fulltime(
+            employee_slack_user_id=slack_uid, employee_name=name, designation=designation
+        )
+    except Exception as exc:
+        logger.warning("Promotion Slack message failed for employee %s: %s", employee_id, exc)
+    finally:
+        db.close()
+
+
 # ✅ CREATE EMPLOYEE
 @router.post("", response_model=EmployeeCreateResponse)
 def create_employee(
     payload: EmployeeCreate,
     http_request: Request,
+    background_tasks: BackgroundTasks = None,
     db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "pm")),
 ):
@@ -419,24 +462,13 @@ def create_employee(
 
     db.commit()
     db.refresh(employee)
-    from app.api.clusters import invalidate_member_picker_cache
-    invalidate_member_picker_cache()
 
-    # ── Auto-generate internship offer letter for interns / contractors ─────────
+    # Letter and email run after the response: building a PDF, uploading it and sending mail
+    # take seconds, and none of it changes what the caller gets back.
     if is_intern_or_contractor(employee.employee_type):
-        try:
-            _doc_svc.generate_document(
-                employee_id=employee.id,
-                doc_type="internship_offer_letter",
-                db=db,
-                uploaded_by=current_user.id,
-            )
-        except Exception as _exc:
-            logging.getLogger(__name__).warning(
-                "Auto-generation of internship_offer_letter failed for employee %s: %s",
-                employee.id,
-                _exc,
-            )
+        after_response(
+            background_tasks, _generate_letter, employee.id, "internship_offer_letter", current_user.id
+        )
 
     # Deliver welcome email with credentials to employee
     portal_url = (
@@ -444,7 +476,9 @@ def create_employee(
         else "https://pmportal.autonexai360.com/login/pm" if user.role in ("pm", "team_lead")
         else EMPLOYEE_PORTAL_URL
     )
-    try_send_signup_approved_email(
+    after_response(
+        background_tasks,
+        try_send_signup_approved_email,
         to_email=employee.email,
         to_name=employee.name,
         temp_password=temp_password,
@@ -457,8 +491,6 @@ def create_employee(
         with db.begin_nested():
             sync_dynamic_clusters_for_employee(db, employee.id)
         db.commit()
-        from app.api.clusters import invalidate_member_picker_cache
-        invalidate_member_picker_cache()
     except Exception as _c_exc:
         db.rollback()
         logging.getLogger(__name__).warning(
@@ -475,7 +507,7 @@ def create_employee(
 
 
 # ✅ LIST EMPLOYEES
-@router.get("", response_model=list[EmployeeResponse], dependencies=[Depends(require_role("admin", "pm", "team_lead"))])
+@cached_get(router, "", response_model=list[EmployeeResponse], dependencies=[Depends(require_role("admin", "pm", "team_lead"))])
 def list_employees(
     status: str = None,
     include_archived: bool = False,
@@ -871,8 +903,15 @@ def _hydrate_employee_items(
             else:
                 e_dict["managers"] = []
 
-        active_admins = db.query(Employee).filter(Employee.designation.ilike("Admin"), Employee.status == "active").all()
-        admin_names = [a.name for a in active_admins]
+        admin_names = _admin_names_cache.get("active_admins")
+        if admin_names is None:
+            admin_names = [
+                r[0]
+                for r in db.query(Employee.name)
+                .filter(Employee.designation.ilike("Admin"), Employee.status == "active")
+                .all()
+            ]
+            _admin_names_cache.set("active_admins", admin_names)
 
         for eid, e_dict in emp_dict.items():
             desig = (e_dict.get("designation") or "").lower()
@@ -884,6 +923,14 @@ def _hydrate_employee_items(
         today = today_ist()
         today_checkins = (
             db.query(DailyCheckIn)
+            .options(
+                load_only(
+                    DailyCheckIn.employee_id,
+                    DailyCheckIn.checked_in_at,
+                    DailyCheckIn.office_floor,
+                    DailyCheckIn.work_mode,
+                )
+            )
             .filter(
                 DailyCheckIn.employee_id.in_(emp_ids),
                 DailyCheckIn.checkin_date == today,
@@ -1049,7 +1096,7 @@ def export_employees_excel(
     return run_single_flight_export(flight_key, _produce)
 
 
-@router.get("/paginated", response_model=dict, dependencies=[Depends(require_role("admin", "pm"))])
+@cached_get(router, "/paginated", response_model=dict, dependencies=[Depends(require_role("admin", "pm"))])
 def list_employees_paginated(
     page: int = Query(1, ge=1),
     limit: int = Query(10, ge=1, le=100),
@@ -1092,8 +1139,17 @@ def list_employees_paginated(
         col_work_model=col_work_model,
         team_only=team_only,
     )
-    total = query.count()
-    items = query.offset((page - 1) * limit).limit(limit).all()
+    if page == 1:
+        peek = query.limit(limit + 1).all()
+        if len(peek) <= limit:
+            items = peek
+            total = len(items)
+        else:
+            items = peek[:limit]
+            total = query.count()
+    else:
+        total = query.count()
+        items = query.offset((page - 1) * limit).limit(limit).all()
     final_items = _hydrate_employee_items(db, items, on_leave_ids)
 
     return {
@@ -1123,30 +1179,30 @@ def get_idle_employees(db: Session = Depends(get_db, scope="function")):
     ).all()
 
 # ✅ GET EMPLOYEE STATS
-@router.get("/stats", dependencies=[Depends(require_role("admin", "pm"))])
+@cached_get(router, "/stats", dependencies=[Depends(require_role("admin", "pm"))])
 def employee_stats(db: Session = Depends(get_db, scope="function")):
     by_designation = db.query(Employee.designation, func.count(Employee.id)).filter(Employee.status != "archived").group_by(Employee.designation).all()
     by_type = db.query(Employee.employee_type, func.count(Employee.id)).filter(Employee.status != "archived").group_by(Employee.employee_type).all()
     by_type_active = db.query(Employee.employee_type, func.count(Employee.id)).filter(Employee.status == "active").group_by(Employee.employee_type).all()
     
     today = today_ist()
-    on_leave_ids = [r[0] for r in db.query(Leave.employee_id).filter(
+    on_leave_ids = {r[0] for r in db.query(Leave.employee_id).filter(
         Leave.start_date <= today,
         Leave.end_date >= today,
         Leave.status != "rejected"
-    ).distinct().all()]
+    ).distinct().all()}
     
-    allocated_ids = [r[0] for r in db.query(Allocation.employee_id).filter(Allocation.is_active == True).distinct().all()]
+    allocated_ids = {r[0] for r in db.query(Allocation.employee_id).filter(Allocation.is_active == True).distinct().all()}
     
-    active_roster = db.query(Employee.id).filter(Employee.status != "archived").all()
-    active_roster_ids = [r[0] for r in active_roster]
+    roster = db.query(Employee.id, Employee.status).all()
+    active_roster_ids = [eid for eid, status in roster if status is not None and status != "archived"]
     
     leave_count = sum(1 for eid in active_roster_ids if eid in on_leave_ids)
     idle_count = sum(1 for eid in active_roster_ids if eid not in on_leave_ids and eid not in allocated_ids)
     
     total_roster = len(active_roster_ids)
     active_count = total_roster - leave_count - idle_count
-    archived_count = db.query(Employee.id).filter(Employee.status == "archived").count()
+    archived_count = sum(1 for _, status in roster if status == "archived")
 
     by_status_dict = {
         "active": active_count,
@@ -1171,7 +1227,7 @@ def employee_stats(db: Session = Depends(get_db, scope="function")):
     }
 
 # ✅ GET EMPLOYEE BY ID
-@router.get("/team-kpi", response_model=dict, dependencies=[Depends(require_role("pm", "team_lead"))])
+@cached_get(router, "/team-kpi", response_model=dict, dependencies=[Depends(require_role("pm", "team_lead"))])
 def get_team_kpis(
     db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user)
@@ -1179,16 +1235,12 @@ def get_team_kpis(
     from app.models.allocation import Allocation
     from app.models.project import DailySheet
     from app.models.leave import Leave
-    from app.services.project_scope import can_act_on_project, has_full_access
-    from datetime import date
-    
+    from app.services.project_scope import filter_actionable_projects
+
     # 1. Get scoped projects
-    all_projects = db.query(DailySheet).all()
-    if has_full_access(current_user):
-        scoped_projects = all_projects
-    else:
-        scoped_projects = [p for p in all_projects if can_act_on_project(db, current_user, p)]
-    
+    all_projects = db.query(DailySheet.id, DailySheet.project_status, DailySheet.assigned_employee_ids).all()
+    scoped_projects = filter_actionable_projects(db, current_user, all_projects)
+
     scoped_project_ids = [p.id for p in scoped_projects]
     
     # Project Health
@@ -1205,7 +1257,7 @@ def get_team_kpis(
             "roles": {"tl": 0, "annotator": 0}
         }
         
-    allocations = db.query(Allocation).filter(
+    allocations = db.query(Allocation.employee_id, Allocation.total_daily_hours).filter(
         Allocation.sub_project_id.in_(scoped_project_ids),
         Allocation.is_active == True
     ).all()
@@ -1223,7 +1275,7 @@ def get_team_kpis(
     
     # 3. Attendance
     today = today_ist()
-    leaves = db.query(Leave).filter(
+    leaves = db.query(Leave.employee_id).filter(
         Leave.employee_id.in_(emp_ids),
         Leave.start_date <= today,
         Leave.end_date >= today,
@@ -1231,7 +1283,7 @@ def get_team_kpis(
     ).all()
     on_leave_ids = {l.employee_id for l in leaves}
     
-    employees = db.query(Employee).filter(Employee.id.in_(emp_ids)).all()
+    employees = db.query(Employee.id, Employee.work_model, Employee.designation).filter(Employee.id.in_(emp_ids)).all()
     wfo = 0
     wfh = 0
     for e in employees:
@@ -1255,7 +1307,7 @@ def get_team_kpis(
     }
 
 
-@router.get("/team-data", response_model=dict, dependencies=[Depends(require_role("pm", "team_lead"))])
+@cached_get(router, "/team-data", response_model=dict, dependencies=[Depends(require_role("pm", "team_lead"))])
 def get_team_data(
     db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user)
@@ -1264,9 +1316,12 @@ def get_team_data(
     from app.models.project import DailySheet
     from app.models.parent_project import MainProject
     from app.schemas.employee import EmployeeResponse
-    from app.services.project_scope import can_act_on_project, has_full_access
-    
-    all_projects = db.query(DailySheet).all()
+    from app.services.project_scope import has_full_access
+
+    all_projects = db.query(
+        DailySheet.id, DailySheet.name, DailySheet.client, DailySheet.project_status,
+        DailySheet.main_project_id, DailySheet.assigned_employee_ids,
+    ).all()
     if has_full_access(current_user):
         scoped_projects = all_projects
     else:
@@ -1305,14 +1360,19 @@ def get_team_data(
     if not scoped_project_ids:
         return {"projects": [], "allocations": [], "employees": []}
         
-    allocations = db.query(Allocation).filter(
+    allocations = db.query(
+        Allocation.id, Allocation.employee_id, Allocation.sub_project_id, Allocation.total_daily_hours
+    ).filter(
         Allocation.sub_project_id.in_(scoped_project_ids),
         Allocation.is_active == True
     ).all()
     
     emp_ids = list(set([a.employee_id for a in allocations if a.employee_id]))
     
-    employees = db.query(Employee).filter(Employee.id.in_(emp_ids)).all()
+    employees = db.query(
+        Employee.id, Employee.name, Employee.email, Employee.slack_user_id, Employee.status,
+        Employee.designation, Employee.phone, Employee.skills, Employee.employee_type,
+    ).filter(Employee.id.in_(emp_ids)).all()
     
     # We only return the specific fields the frontend needs to avoid sending huge payloads
     return {
@@ -1513,16 +1573,13 @@ def update_employee(
                     ),
                     type="employee_converted",
                 ))
-                # Dispatch Slack DM to promoted employee
-                try:
-                    slack_uid = employee.slack_user_id or try_get_or_cache_employee_slack_user_id(db, employee)
-                    try_notify_employee_promoted_fulltime(
-                        employee_slack_user_id=slack_uid,
-                        employee_name=employee.name,
-                        designation=employee.designation,
-                    )
-                except Exception as _exc:
-                    logger.warning("[update_employee] Could not send promotion Slack message: %s", _exc)
+                after_response(
+                    background_tasks,
+                    _notify_promoted_to_fulltime,
+                    employee.id,
+                    employee.name,
+                    employee.designation,
+                )
 
     # Keep corresponding salary record in sync with name, employment_type, and status
     _sync_employee_to_salary(
@@ -1540,8 +1597,6 @@ def update_employee(
             from app.services.cluster_service import sync_dynamic_clusters_for_employee
             with db.begin_nested():
                 sync_dynamic_clusters_for_employee(db, employee.id)
-            from app.api.clusters import invalidate_member_picker_cache
-            invalidate_member_picker_cache()
         except Exception as _c_exc:
             logger.warning("[update_employee] Dynamic cluster sync failed: %s", _c_exc)
 
@@ -1586,21 +1641,17 @@ def update_employee(
 
     db.commit()
     db.refresh(employee)
-    from app.api.clusters import invalidate_member_picker_cache
-    invalidate_member_picker_cache()
 
-    # Invalidate L1 RAM cache for this employee profile
+    # The commit already clears this; stated here so it also holds for a mocked session.
     from app.services.project_cache import employee_profile_l1_cache
     employee_profile_l1_cache.invalidate(employee.id)
+
 
     # If date_of_joining was updated, offload scoped badge recalculation to BackgroundTasks
     if "date_of_joining" in update_data:
         from app.services.badge_service import recalculate_employee_milestones_async
         background_tasks.add_task(recalculate_employee_milestones_async, employee.id)
 
-    if linked_user:
-        from app.services.auth_service import invalidate_user_auth_cache
-        invalidate_user_auth_cache(linked_user.id)
     return employee
 
 
@@ -1738,12 +1789,7 @@ def verify_employee_email_change(
     db.delete(otp_record)
     db.commit()
     db.refresh(employee)
-    from app.api.clusters import invalidate_member_picker_cache
-    invalidate_member_picker_cache()
     
-    if linked_user:
-        from app.services.auth_service import invalidate_user_auth_cache
-        invalidate_user_auth_cache(linked_user.id)
 
     return employee
 
@@ -1757,6 +1803,7 @@ class ConvertToFulltimeBody(BaseModel):
 def convert_to_fulltime(
     employee_id: int,
     http_request: Request,
+    background_tasks: BackgroundTasks = None,
     body: ConvertToFulltimeBody = ConvertToFulltimeBody(),
     db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "pm")),
@@ -1856,42 +1903,14 @@ def convert_to_fulltime(
 
     db.commit()
     db.refresh(employee)
-    from app.api.clusters import invalidate_member_picker_cache
-    invalidate_member_picker_cache()
 
-    if linked_user:
-        from app.services.auth_service import invalidate_user_auth_cache
-        invalidate_user_auth_cache(linked_user.id)
 
-    # ── Auto-generate full-time offer letter on conversion ──────────────────────
-    try:
-        _doc_svc.generate_document(
-            employee_id=employee.id,
-            doc_type="fulltime_offer_letter",
-            db=db,
-            uploaded_by=current_user.id,
-        )
-    except Exception as _exc:
-        logging.getLogger(__name__).warning(
-            "Auto-generation of fulltime_offer_letter failed for employee %s: %s",
-            employee.id,
-            _exc,
-        )
-
-    # ── Dispatch Slack DM to promoted employee ─────────────────────────────────
-    try:
-        slack_uid = employee.slack_user_id or try_get_or_cache_employee_slack_user_id(db, employee)
-        try_notify_employee_promoted_fulltime(
-            employee_slack_user_id=slack_uid,
-            employee_name=employee.name,
-            designation=employee.designation,
-        )
-    except Exception as _exc:
-        logging.getLogger(__name__).warning(
-            "Sending full-time promotion Slack notification failed for employee %s: %s",
-            employee.id,
-            _exc,
-        )
+    after_response(
+        background_tasks, _generate_letter, employee.id, "fulltime_offer_letter", current_user.id
+    )
+    after_response(
+        background_tasks, _notify_promoted_to_fulltime, employee.id, employee.name, employee.designation
+    )
 
     return employee
 
@@ -1984,13 +2003,6 @@ def delete_employee(
         )
 
         db.commit()
-        from app.api.clusters import invalidate_member_picker_cache
-        invalidate_member_picker_cache()
-        from app.services.project_cache import employee_profile_l1_cache
-        employee_profile_l1_cache.invalidate(employee.id)
-        if linked_user:
-            from app.services.auth_service import invalidate_user_auth_cache
-            invalidate_user_auth_cache(linked_user.id)
         return {"message": "Employee archived successfully"}
     except SQLAlchemyError:
         db.rollback()
@@ -2055,9 +2067,6 @@ def restore_employee(
 
         db.commit()
         db.refresh(employee)
-        if linked_user:
-            from app.services.auth_service import invalidate_user_auth_cache
-            invalidate_user_auth_cache(linked_user.id)
         return employee
     except SQLAlchemyError:
         db.rollback()
@@ -2186,6 +2195,7 @@ def get_employee_slack_link(employee_id: int, db: Session = Depends(get_db, scop
     if not employee:
         raise HTTPException(status_code=404, detail="Employee not found")
 
+    release_connection(db)
     slack_user_id = try_get_or_cache_employee_slack_user_id(db, employee)
     if not slack_user_id:
         raise HTTPException(
@@ -2204,7 +2214,7 @@ def get_employee_slack_link(employee_id: int, db: Session = Depends(get_db, scop
 
 # ── Profile picture (avatar) ────────────────────────────────────────
 @router.post("/{employee_id}/avatar", response_model=EmployeeResponse)
-async def upload_employee_avatar(
+def upload_employee_avatar(
     employee_id: int,
     request: Request,
     file: UploadFile = File(...),
@@ -2235,13 +2245,14 @@ async def upload_employee_avatar(
             ),
         )
 
-    file_bytes = await file.read()
+    file_bytes = file.file.read()
     if not file_bytes:
         raise HTTPException(status_code=400, detail="Uploaded file is empty")
     if len(file_bytes) > MAX_AVATAR_BYTES:
         raise HTTPException(status_code=400, detail="Image is too large (max 5 MB)")
 
     stored_name = f"{uuid4().hex}{suffix}"
+    release_connection(db)
     try:
         public_url = upload_to_bucket(
             AVATAR_BUCKET, file_bytes, stored_name, AVATAR_CONTENT_TYPES[suffix]
@@ -2312,6 +2323,7 @@ def set_employee_avatar_from_slack(
 
     check_employee_access(employee, current_user)
 
+    release_connection(db)
     avatar_url = try_lookup_employee_avatar(employee)
     if not avatar_url:
         raise HTTPException(
@@ -2346,10 +2358,6 @@ def set_employee_avatar_from_slack(
     )
     db.commit()
     db.refresh(employee)
-    from app.api.clusters import invalidate_member_picker_cache
-    invalidate_member_picker_cache()
-    from app.services.project_cache import employee_profile_l1_cache
-    employee_profile_l1_cache.invalidate(employee.id)
     return employee
 
 
@@ -2370,10 +2378,6 @@ def delete_employee_avatar(
     employee.avatar_url = None
     db.commit()
     db.refresh(employee)
-    from app.api.clusters import invalidate_member_picker_cache
-    invalidate_member_picker_cache()
-    from app.services.project_cache import employee_profile_l1_cache
-    employee_profile_l1_cache.invalidate(employee.id)
     # After the commit: the row is what the UI reads, so clearing it is the part
     # that must succeed. A Slack URL or a legacy /uploads/ one is not ours to
     # delete and is skipped.
