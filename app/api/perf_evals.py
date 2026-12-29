@@ -17,8 +17,9 @@ from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import and_, func, or_
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only
 from app.services.auth_service import get_current_user, has_team_read, require_role
+from app.services.view_cache import cached_get
 from app.services import project_scope
 from app.services.perf_cache import perf_cache
 from pydantic import BaseModel, field_validator
@@ -76,8 +77,8 @@ def _notify_on_submit(db: Session, ev: PerfEvaluation) -> None:
     if ev.project_id == 0:
         # PM self-report → all active admins
         from app.models.user import User as _User
-        for admin_user in db.query(_User).filter(_User.role == "admin", _User.is_active == True).all():
-            push(admin_user.id,
+        for (admin_id,) in db.query(_User.id).filter(_User.role == "admin", _User.is_active == True).all():
+            push(admin_id,
                  f"PM self-evaluation submitted",
                  f"{who} submitted their {label} self-evaluation for your approval.",
                  "perf_pm_submitted")
@@ -87,13 +88,23 @@ def _notify_on_submit(db: Session, ev: PerfEvaluation) -> None:
     # Employee evaluation → notify the project's PM(s)
     from app.models.user import User as _User
     pm_employee_ids: set[int] = set()
-    sheet = db.query(DailySheet).filter(DailySheet.id == ev.project_id).first()
+    sheet = (
+        db.query(DailySheet)
+        .options(load_only(DailySheet.id, DailySheet.name, DailySheet.main_project_id, DailySheet.sub_project_id))
+        .filter(DailySheet.id == ev.project_id)
+        .first()
+    )
     main_project_id = getattr(sheet, "main_project_id", None) if sheet else None
     if not main_project_id and sheet and getattr(sheet, "sub_project_id", None):
-        sub = db.query(SubProject).filter(SubProject.id == sheet.sub_project_id).first()
-        main_project_id = getattr(sub, "main_project_id", None) if sub else None
+        sub = db.query(SubProject.main_project_id).filter(SubProject.id == sheet.sub_project_id).first()
+        main_project_id = sub[0] if sub else None
     if main_project_id:
-        mp = db.query(MainProject).filter(MainProject.id == main_project_id).first()
+        mp = (
+            db.query(MainProject)
+            .options(load_only(MainProject.id, MainProject.program_manager_id, MainProject.program_manager_ids))
+            .filter(MainProject.id == main_project_id)
+            .first()
+        )
         if mp:
             if getattr(mp, "program_manager_ids", None):
                 pm_employee_ids.update([pid for pid in mp.program_manager_ids if pid])
@@ -102,18 +113,21 @@ def _notify_on_submit(db: Session, ev: PerfEvaluation) -> None:
 
     project_name = getattr(sheet, "name", None) or "a project"
     notified = False
-    for emp_id in pm_employee_ids:
-        pm_user = db.query(_User).filter(_User.employee_id == emp_id, _User.is_active == True).first()
-        if pm_user:
+    if pm_employee_ids:
+        for (pm_user_id,) in (
+            db.query(_User.id)
+            .filter(_User.employee_id.in_(pm_employee_ids), _User.is_active == True)
+            .all()
+        ):
             notified = True
-            push(pm_user.id,
+            push(pm_user_id,
                  "New self-evaluation submitted",
                  f"{who} submitted a {label} self-evaluation for “{project_name}”.",
                  "perf_submitted")
 
     if not notified:
-        for admin_user in db.query(_User).filter(_User.role == "admin", _User.is_active == True).all():
-            push(admin_user.id,
+        for (admin_id,) in db.query(_User.id).filter(_User.role == "admin", _User.is_active == True).all():
+            push(admin_id,
                  "New self-evaluation submitted",
                  f"{who} submitted a {label} self-evaluation for “{project_name}” (no PM assigned).",
                  "perf_submitted")
@@ -380,9 +394,22 @@ def _build_perf_evals_query(
     elif pm_id and str(pm_id) != "all":
         pm_ids = [int(p.strip()) for p in str(pm_id).split(",") if p.strip().isdigit()]
         if pm_ids:
-            main_projects = db.query(MainProject).all()
-            daily_sheets = db.query(DailySheet).all()
-            allocations = db.query(Allocation).filter(Allocation.employee_id.in_(pm_ids)).all()
+            main_projects = (
+                db.query(MainProject)
+                .options(load_only(MainProject.id, MainProject.program_manager_id, MainProject.program_manager_ids))
+                .all()
+            )
+            daily_sheets = (
+                db.query(DailySheet)
+                .options(load_only(DailySheet.id, DailySheet.assigned_employee_ids, DailySheet.main_project_id))
+                .all()
+            )
+            allocations = (
+                db.query(Allocation)
+                .options(load_only(Allocation.employee_id, Allocation.sub_project_id))
+                .filter(Allocation.employee_id.in_(pm_ids))
+                .all()
+            )
             all_pm_sub_project_ids = set()
             for pid in pm_ids:
                 pm_sub_projects = _get_pm_sub_projects(daily_sheets, main_projects, pid, allocations)
@@ -506,7 +533,7 @@ def export_perf_evals_excel(
     role_filter: Optional[str] = None,
     pm_id: Optional[str] = None,
     type: Optional[str] = None,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     """Export filtered performance evaluations to Excel (.xlsx) matching the Performance table."""
@@ -583,7 +610,7 @@ def export_perf_evals_excel(
     return run_single_flight_export(flight_key, _produce)
 
 
-@router.get("", response_model=dict)
+@cached_get(router, "", response_model=dict)
 def list_evals(
     project_id: Optional[str] = None,
     employee_id: Optional[int] = None,
@@ -595,7 +622,7 @@ def list_evals(
     type: Optional[str] = None,  # 'employee' (exclude pm self evals), 'pm' (only pm self evals), 'bonus'
     page: int = Query(1, ge=1),
     limit: int = Query(25, ge=1, le=500),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user)
 ):
     page_num = page if isinstance(page, int) else int(getattr(page, "default", 1))
@@ -671,14 +698,14 @@ def list_evals(
 
 
 
-@router.get("/admin-kpi", response_model=dict)
+@cached_get(router, "/admin-kpi", response_model=dict)
 def get_admin_perf_kpi(
     period: Optional[str] = None,
     project_id: Optional[str] = None,
     role_filter: Optional[str] = None,
     search: Optional[str] = None,
     type: Optional[str] = None,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "hr", "pm"))
 ):
     # ── 1. Dual-Tier Cache Check (L1 RAM -> L2 Redis) ───────────────────
@@ -809,10 +836,10 @@ def get_admin_perf_kpi(
 
     return result
 
-@router.get("/dashboard", response_model=dict)
+@cached_get(router, "/dashboard", response_model=dict)
 
 def get_review_dashboard(
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "pm", "hr", "team_lead")),
 ):
     """Pre-scoped, pre-aggregated data for the Performance Reviews page.
@@ -829,10 +856,21 @@ def get_review_dashboard(
     pm_employee_id = current_user.employee_id
     role = current_user.role
 
-    main_projects = db.query(MainProject).all()
-    daily_sheets = db.query(DailySheet).all()
+    main_projects = (
+        db.query(MainProject)
+        .options(load_only(MainProject.id, MainProject.program_manager_id, MainProject.program_manager_ids))
+        .all()
+    )
+    daily_sheets = (
+        db.query(DailySheet)
+        .options(load_only(DailySheet.id, DailySheet.name, DailySheet.client, DailySheet.assigned_employee_ids, DailySheet.main_project_id))
+        .all()
+    )
     allocations = (
-        db.query(Allocation).filter(Allocation.employee_id == pm_employee_id).all()
+        db.query(Allocation)
+        .options(load_only(Allocation.employee_id, Allocation.sub_project_id))
+        .filter(Allocation.employee_id == pm_employee_id)
+        .all()
         if pm_employee_id else []
     )
 
@@ -855,7 +893,13 @@ def get_review_dashboard(
 
     employee_ids = {e.employee_id for e in evals}
     employees_by_id = (
-        {e.id: e for e in db.query(Employee).filter(Employee.id.in_(employee_ids)).all()}
+        {
+            e.id: e
+            for e in db.query(Employee)
+            .options(load_only(Employee.id, Employee.name, Employee.designation))
+            .filter(Employee.id.in_(employee_ids))
+            .all()
+        }
         if employee_ids else {}
     )
 
@@ -902,7 +946,7 @@ def get_review_dashboard(
 @router.post("", response_model=PerfEvalResponse, status_code=201)
 def create_eval(
     payload: PerfEvalCreate,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user)
 ):
     from zoneinfo import ZoneInfo
@@ -1006,7 +1050,6 @@ def create_eval(
     db.add(ev)
     db.commit()
     db.refresh(ev)
-    perf_cache.invalidate_period(ev.period)
     try:
         _notify_on_submit(db, ev)
     except Exception:
@@ -1018,7 +1061,7 @@ def create_eval(
 def review_eval(
     eval_id: int,
     payload: PerfEvalReview,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "pm")),
 ):
     ev = db.query(PerfEvaluation).filter(PerfEvaluation.id == eval_id).first()
@@ -1072,14 +1115,13 @@ def review_eval(
 
     db.commit()
     db.refresh(ev)
-    perf_cache.invalidate_period(ev.period)
     return ev
 
 
 @router.delete("/{eval_id}")
 def delete_eval(
     eval_id: int,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "pm")),
 ):
     ev = db.query(PerfEvaluation).filter(PerfEvaluation.id == eval_id).first()
@@ -1090,8 +1132,6 @@ def delete_eval(
         db, current_user, ev.employee_id, action="delete an evaluation"
     )
 
-    period_to_invalidate = ev.period
     db.delete(ev)
     db.commit()
-    perf_cache.invalidate_period(period_to_invalidate)
     return {"message": "Evaluation deleted successfully"}

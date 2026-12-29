@@ -38,6 +38,8 @@ from app.models.allocation import Allocation
 from app.models.employee import Employee
 from app.models.project import DailySheet
 from app.models.user import User
+from app.services import cache_sync
+from app.services.project_cache import InMemoryTTLCache
 
 # Roles that bypass project scoping entirely. HR carries combined Admin + PM access,
 # matching require_role.
@@ -92,13 +94,33 @@ def _normalise(value: Optional[str]) -> str:
 
 
 def _designations(db: Session, ids: set[int]) -> dict[int, str]:
-    """employee id -> normalised designation, in one query."""
+    """employee id -> normalised designation, in one column-projected query."""
     if not ids:
         return {}
     return {
-        employee.id: _normalise(employee.designation)
-        for employee in db.query(Employee).filter(Employee.id.in_(ids)).all()
+        emp_id: _normalise(desig)
+        for emp_id, desig in db.query(Employee.id, Employee.designation).filter(Employee.id.in_(ids)).all()
     }
+
+
+def filter_actionable_projects(db: Session, user: Optional[User], projects: Iterable) -> list:
+    """The `projects` that :func:`can_act_on_project` would allow, in a fixed two queries
+    instead of up to four per project. Items need `id` and `assigned_employee_ids`."""
+    projects = list(projects)
+    if has_full_access(user):
+        return projects
+    actor_id = _actor_employee_id(user)
+    if actor_id is None:
+        return []
+    is_lead = _designations(db, {actor_id}).get(actor_id) in TEAM_LEAD_TAGS
+    led = {
+        project_id
+        for project_id, role_tags in db.query(Allocation.sub_project_id, Allocation.role_tags).filter(
+            Allocation.employee_id == actor_id
+        )
+        if (any(_normalise(tag) in TEAM_LEAD_TAGS for tag in role_tags) if role_tags else is_lead)
+    }
+    return [p for p in projects if p.id in led or actor_id in _as_int_set(p.assigned_employee_ids)]
 
 
 def _assigned_manager_ids(db: Session, project: Optional[DailySheet]) -> set[int]:
@@ -225,52 +247,8 @@ def can_act_on_project(
     return actor_employee_id in project_actor_ids(db, project)
 
 
-class InMemoryTTLCache:
-    """Thread-safe in-memory cache with TTL. Zero Redis dependency.
-    Safe for Railway 40 worker threads.
-    """
-    def __init__(self, ttl_seconds: float = 60.0, max_size: int = 1000):
-        self.ttl = ttl_seconds
-        self.max_size = max_size
-        self._cache: dict[int, tuple[float, set[int]]] = {}
-        self._lock = threading.Lock()
-
-    def get(self, key: int) -> Optional[set[int]]:
-        now = time.monotonic()
-        with self._lock:
-            if key in self._cache:
-                timestamp, value = self._cache[key]
-                if now - timestamp < self.ttl:
-                    return set(value)
-                del self._cache[key]
-        return None
-
-    def set(self, key: int, value: set[int]):
-        now = time.monotonic()
-        with self._lock:
-            # Self-prune expired keys if cache reaches max_size to prevent memory leak
-            if len(self._cache) >= self.max_size:
-                expired = [k for k, (ts, _) in self._cache.items() if now - ts >= self.ttl]
-                for k in expired:
-                    del self._cache[k]
-                if len(self._cache) >= self.max_size:
-                    self._cache.pop(next(iter(self._cache)), None)
-            self._cache[key] = (now, set(value))
-
-    def invalidate(self, key: Optional[int] = None):
-        with self._lock:
-            if key is not None:
-                self._cache.pop(key, None)
-            else:
-                self._cache.clear()
-
-
-project_scope_cache = InMemoryTTLCache(ttl_seconds=60.0)
-
-
-def invalidate_project_scope_cache(actor_id: Optional[int] = None) -> None:
-    """Invalidate cached authorized project IDs for a specific user or everyone."""
-    project_scope_cache.invalidate(actor_id)
+_SCOPE_TABLES = ("daily_sheets", "allocations", "employees", "users")
+project_scope_cache = InMemoryTTLCache(ttl_seconds=60.0, tables=_SCOPE_TABLES)
 
 
 def get_authorized_project_ids(db: Optional[Session] = None, user: Optional[User] = None) -> Optional[set[int]]:
@@ -402,7 +380,7 @@ def escalates_to_pm(db: Session, employee_id: Optional[int]) -> bool:
 
 import time
 
-_MANAGEABLE_CACHE: dict[tuple[int, str, bool], tuple[float, set[int]]] = {}
+_MANAGEABLE_CACHE: dict[tuple[int, str, bool, str], tuple[float, set[int]]] = {}
 _MANAGEABLE_CACHE_TTL = 30.0  # 30-second TTL to absorb burst requests and protect connection pool
 _MANAGEABLE_CACHE_LOCK = threading.Lock()
 
@@ -439,7 +417,8 @@ def get_manageable_employee_ids(
 
     # Check in-memory burst cache to protect 14-connection Supabase pool
     actor_role = (user.role or "").strip().lower() if user else ""
-    cache_key = (actor_id, actor_role, exclude_self)
+    # Versioned: a revoked allocation must stop granting access at once, not after the TTL.
+    cache_key = (actor_id, actor_role, exclude_self, cache_sync.token(*_SCOPE_TABLES))
     now = time.monotonic()
     with _MANAGEABLE_CACHE_LOCK:
         if cache_key in _MANAGEABLE_CACHE:

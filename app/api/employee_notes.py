@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy.orm import Session
 
 from app.db.database import get_db
+from app.services.view_cache import cached_get
 from app.models.employee import Employee
 from app.models.employee_note import EmployeeNote
 from app.models.user import User
@@ -35,21 +36,32 @@ def _ensure_note_read_access_for_employee(employee_id: int, current_user: User, 
     raise HTTPException(status_code=403, detail="Access denied")
 
 
-def _enrich_note(db: Session, note: EmployeeNote) -> dict:
-    employee = db.query(Employee).filter(Employee.id == note.employee_id).first()
-    issuer = db.query(User).filter(User.id == note.issued_by).first() if note.issued_by else None
+def _enrich_note(
+    db: Session,
+    note: EmployeeNote,
+    employee_name: Optional[str] = None,
+    issued_by_name: Optional[str] = None,
+    *,
+    lookup_missing: bool = True,
+) -> dict:
+    if lookup_missing and employee_name is None:
+        row = db.query(Employee.name).filter(Employee.id == note.employee_id).first()
+        employee_name = row[0] if row else None
+    if lookup_missing and issued_by_name is None and note.issued_by:
+        row = db.query(User.name).filter(User.id == note.issued_by).first()
+        issued_by_name = row[0] if row else None
 
     return {
         "id": note.id,
         "employee_id": note.employee_id,
-        "employee_name": employee.name if employee else None,
+        "employee_name": employee_name,
         "type": note.type,
         "title": note.title,
         "content": note.content,
         "severity": note.severity,
         "status": note.status,
         "issued_by": note.issued_by,
-        "issued_by_name": issuer.name if issuer else None,
+        "issued_by_name": issued_by_name,
         "issued_at": note.issued_at,
         "resolved_at": note.resolved_at,
         "resolved_by": note.resolved_by,
@@ -63,7 +75,7 @@ def _enrich_note(db: Session, note: EmployeeNote) -> dict:
 def create_employee_note(
     payload: EmployeeNoteCreate,
     http_request: Request,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "pm", "hr", "team_lead")),
 ):
     if payload.type not in ALLOWED_TYPES:
@@ -123,12 +135,12 @@ def create_employee_note(
     return _enrich_note(db, note)
 
 
-@router.get("", response_model=List[dict])
+@cached_get(router, "", response_model=List[dict])
 def list_employee_notes(
     employee_id: Optional[int] = None,
     type: Optional[str] = Query(None, alias="type"),
     status: Optional[str] = None,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     query = db.query(EmployeeNote)
@@ -152,15 +164,29 @@ def list_employee_notes(
         query = query.filter(EmployeeNote.status == status)
 
     notes = query.order_by(EmployeeNote.issued_at.desc(), EmployeeNote.id.desc()).all()
-    return [_enrich_note(db, n) for n in notes]
+    if not notes:
+        return []
+    emp_ids = list({n.employee_id for n in notes if n.employee_id})
+    issuer_ids = list({n.issued_by for n in notes if n.issued_by})
+    emp_names = dict(db.query(Employee.id, Employee.name).filter(Employee.id.in_(emp_ids)).all()) if emp_ids else {}
+    issuer_names = dict(db.query(User.id, User.name).filter(User.id.in_(issuer_ids)).all()) if issuer_ids else {}
+    return [
+        _enrich_note(
+            db, n,
+            employee_name=emp_names.get(n.employee_id),
+            issued_by_name=issuer_names.get(n.issued_by),
+            lookup_missing=False,
+        )
+        for n in notes
+    ]
 
 
-@router.get("/by-employee/{employee_id}", response_model=List[dict])
+@cached_get(router, "/by-employee/{employee_id}", response_model=List[dict])
 def list_notes_by_employee(
     employee_id: int,
     type: Optional[str] = Query(None, alias="type"),
     status: Optional[str] = None,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     employee = db.query(Employee).filter(Employee.id == employee_id).first()
@@ -180,13 +206,25 @@ def list_notes_by_employee(
         query = query.filter(EmployeeNote.status == status)
 
     notes = query.order_by(EmployeeNote.issued_at.desc(), EmployeeNote.id.desc()).all()
-    return [_enrich_note(db, n) for n in notes]
+    if not notes:
+        return []
+    issuer_ids = list({n.issued_by for n in notes if n.issued_by})
+    issuer_names = dict(db.query(User.id, User.name).filter(User.id.in_(issuer_ids)).all()) if issuer_ids else {}
+    return [
+        _enrich_note(
+            db, n,
+            employee_name=employee.name,
+            issued_by_name=issuer_names.get(n.issued_by),
+            lookup_missing=False,
+        )
+        for n in notes
+    ]
 
 
 @router.get("/{note_id}", response_model=dict)
 def get_employee_note(
     note_id: int,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     note = db.query(EmployeeNote).filter(EmployeeNote.id == note_id).first()
@@ -202,7 +240,7 @@ def update_employee_note(
     note_id: int,
     payload: EmployeeNoteUpdate,
     http_request: Request,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "pm", "hr", "team_lead")),
 ):
     note = db.query(EmployeeNote).filter(EmployeeNote.id == note_id).first()
@@ -265,7 +303,7 @@ def resolve_employee_note(
     note_id: int,
     payload: EmployeeNoteResolve,
     http_request: Request,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "pm", "hr", "team_lead")),
 ):
     note = db.query(EmployeeNote).filter(EmployeeNote.id == note_id).first()
@@ -316,7 +354,7 @@ def resolve_employee_note(
 def delete_employee_note(
     note_id: int,
     http_request: Request,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "pm", "hr", "team_lead")),
 ):
     note = db.query(EmployeeNote).filter(EmployeeNote.id == note_id).first()

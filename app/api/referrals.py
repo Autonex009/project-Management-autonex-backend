@@ -18,11 +18,13 @@ import os
 from datetime import datetime, date
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
+from fastapi import BackgroundTasks, APIRouter, Depends, Header, HTTPException, Query, status
 from pydantic import BaseModel, EmailStr
 from sqlalchemy.orm import Session
 
 from app.db.database import get_db
+from app.services.view_cache import cached_get
+from app.utils.after_response import after_response
 from app.models.employee import Employee
 from app.models.notification import Notification
 from app.models.referral import Referral
@@ -93,14 +95,19 @@ def _push_notification(db: Session, user_id: int, title: str, message: str, noti
     db.add(Notification(user_id=user_id, title=title, message=message, type=notif_type))
 
 
-def _enrich(ref: Referral, db: Session) -> ReferralResponse:
-    referrer_name = None
-    referrer_email = None
-    if ref.referrer_id:
-        emp = db.query(Employee).filter(Employee.id == ref.referrer_id).first()
-        if emp:
-            referrer_name = emp.name
-            referrer_email = emp.email
+def _referrers(db: Session, refs) -> dict:
+    """employee id -> (name, email) for everyone who made one of `refs`, in one query."""
+    ids = {ref.referrer_id for ref in refs if ref.referrer_id}
+    if not ids:
+        return {}
+    rows = db.query(Employee.id, Employee.name, Employee.email).filter(Employee.id.in_(ids)).all()
+    return {row[0]: (row[1], row[2]) for row in rows}
+
+
+def _enrich(ref: Referral, db: Session, referrers: Optional[dict] = None) -> ReferralResponse:
+    if referrers is None:
+        referrers = _referrers(db, [ref])
+    referrer_name, referrer_email = referrers.get(ref.referrer_id, (None, None))
     return ReferralResponse(
         **{c.name: getattr(ref, c.name) for c in ref.__table__.columns},
         referrer_name=referrer_name,
@@ -115,7 +122,8 @@ def _enrich(ref: Referral, db: Session) -> ReferralResponse:
 def submit_referral(
     body: ReferralCreate,
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    background_tasks: BackgroundTasks = None,
+    db: Session = Depends(get_db, scope="function"),
 ):
     """Employee submits a candidate referral."""
     # Resolve referrer employee record
@@ -157,7 +165,9 @@ def submit_referral(
     db.refresh(ref)
 
     # Email confirmation to referrer
-    try_send_referral_confirmation_email(
+    after_response(
+        background_tasks,
+        try_send_referral_confirmation_email,
         referrer_name=referrer_name,
         referrer_email=referrer_email,
         candidate_name=body.candidate_name,
@@ -167,12 +177,12 @@ def submit_referral(
     return _enrich(ref, db)
 
 
-@router.get("/api/referrals", response_model=List[ReferralResponse])
+@cached_get(router, "/api/referrals", response_model=List[ReferralResponse])
 def list_referrals(
     referrer_id: Optional[int] = Query(None),
     status_filter: Optional[str] = Query(None, alias="status"),
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
 ):
     """
     Admin: all referrals (optionally filtered).
@@ -194,14 +204,15 @@ def list_referrals(
         q = q.filter(Referral.status == status_filter)
 
     refs = q.order_by(Referral.created_at.desc()).all()
-    return [_enrich(r, db) for r in refs]
+    referrers = _referrers(db, refs)
+    return [_enrich(r, db, referrers) for r in refs]
 
 
 @router.get("/api/referrals/{referral_id}", response_model=ReferralResponse)
 def get_referral(
     referral_id: int,
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
 ):
     ref = db.query(Referral).filter(Referral.id == referral_id).first()
     if not ref:
@@ -224,7 +235,8 @@ def update_referral_status(
     referral_id: int,
     body: StatusUpdate,
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    background_tasks: BackgroundTasks = None,
+    db: Session = Depends(get_db, scope="function"),
 ):
     """Admin-only: update referral status and optionally add a note."""
     if current_user.role not in ("admin", "hr"):
@@ -262,7 +274,9 @@ def update_referral_status(
                 message=f"Your referral for {ref.candidate_name} is now: {STATUS_LABELS.get(body.status, body.status)}.",
             )
             # Email notification
-            try_send_referral_status_update_email(
+            after_response(
+                background_tasks,
+                try_send_referral_status_update_email,
                 referrer_name=referrer_user.name,
                 referrer_email=referrer_user.email,
                 candidate_name=ref.candidate_name,
@@ -279,7 +293,7 @@ def update_referral_status(
 def delete_referral(
     referral_id: int,
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
 ):
     """
     Employee: can withdraw only their own pending referrals.
@@ -351,7 +365,7 @@ def external_list_referrals(
     status_filter: Optional[str] = Query(None, alias="status"),
     position: Optional[str] = Query(None),
     since: Optional[date] = Query(None, description="Return only referrals submitted on or after this date (YYYY-MM-DD)"),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     _: None = Depends(_verify_api_key),
 ):
     q = db.query(Referral)

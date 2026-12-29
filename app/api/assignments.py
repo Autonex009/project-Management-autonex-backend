@@ -67,7 +67,7 @@ def _assignment_counts(db: Session, assignment_id: int) -> tuple[int, int, int, 
 def create_assignment(
     payload: AssignmentCreate,
     request: Request,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_assessment_admin),
 ):
     """
@@ -177,7 +177,7 @@ def list_assignments(
     is_active: Optional[bool] = Query(True),
     limit: int = Query(100, ge=1, le=500),
     offset: int = Query(0, ge=0),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_assessment_admin),
 ):
     """Admin/HR only: Lists assignments with completion analytics, excluding cancelled/archived/inactive."""
@@ -185,8 +185,8 @@ def list_assignments(
         return []
 
     query = db.query(Assignment).options(
-        joinedload(Assignment.cluster),
-        joinedload(Assignment.assessment).defer(Assessment.test_config),
+        joinedload(Assignment.cluster).load_only(Cluster.id, Cluster.name),
+        joinedload(Assignment.assessment).load_only(Assessment.id, Assessment.title),
     )
     if cluster_id:
         query = query.filter(Assignment.cluster_id == cluster_id)
@@ -249,7 +249,7 @@ def list_assignments(
 def deactivate_assignment(
     assignment_id: int,
     request: Request,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_assessment_admin),
 ):
     """Admin/HR only: Soft-deactivates an assignment and deduplicates candidate enrollments."""
@@ -292,7 +292,7 @@ def update_assignment_deadline(
     assignment_id: int,
     payload: AssignmentDeadlineUpdate,
     request: Request,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_assessment_admin),
 ):
     """

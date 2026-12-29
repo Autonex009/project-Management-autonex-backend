@@ -1,10 +1,3 @@
-from app.db.database import SessionLocal
-from sqlalchemy.orm import Session
-from typing import Generator
-
-def get_db() -> Generator[Session, None, None]:
-    db = SessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
+"""Kept for existing imports. Must be the same function everywhere, or a request that uses
+both opens two sessions and holds two pooled connections."""
+from app.db.database import get_db  # noqa: F401

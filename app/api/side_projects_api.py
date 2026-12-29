@@ -224,7 +224,7 @@ class SideProjectResponse(BaseModel):
 @router.get("", response_model=List[SideProjectResponse])
 def list_side_projects(
     employee_id: Optional[int] = None,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     """
@@ -262,7 +262,7 @@ def list_side_projects(
 def create_side_project(
     payload: SideProjectCreate,
     http_request: Request,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     employee = db.query(Employee).filter(Employee.id == payload.employee_id).first()
@@ -330,7 +330,7 @@ def create_side_project(
 def update_side_project(
     sp_id: int,
     payload: SideProjectUpdate,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     sp = db.query(SideProject).filter(SideProject.id == sp_id).first()
@@ -351,7 +351,7 @@ def update_side_project(
 def delete_side_project(
     sp_id: int,
     http_request: Request,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     sp = db.query(SideProject).filter(SideProject.id == sp_id).first()

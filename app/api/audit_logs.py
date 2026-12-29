@@ -171,7 +171,7 @@ def list_audit_logs(
     entity_type: Optional[str] = None,
     date_from: Optional[date_type] = None,
     date_to: Optional[date_type] = None,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     _admin: User = Depends(require_admin_only),
 ):
     """Paginated, filtered listing — newest first.
@@ -255,7 +255,7 @@ def list_audit_logs(
 
 @router.get("/stats")
 def audit_log_stats(
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     _admin: User = Depends(require_admin_only),
 ):
     """Headline counts for the dashboard cards.
@@ -326,7 +326,7 @@ def audit_log_stats(
 
 @router.get("/filters")
 def audit_log_filters(
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     _admin: User = Depends(require_admin_only),
 ):
     """Distinct values for the filter controls, so the UI offers only real options."""
@@ -362,7 +362,7 @@ def audit_log_filters(
 def audit_log_for_entity(
     entity_type: str,
     entity_id: int,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     _admin: User = Depends(require_admin_only),
 ):
     """Full timeline for one record — oldest first, so it reads as a story.

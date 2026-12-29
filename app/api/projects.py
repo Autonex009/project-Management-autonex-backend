@@ -2,6 +2,7 @@ from collections import defaultdict
 from datetime import date, timedelta
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, Query, BackgroundTasks
 from app.services.auth_service import get_current_user, require_role
+from app.services.view_cache import cached_get
 from app.services import audit_service, project_scope
 from sqlalchemy.orm import Session
 from sqlalchemy.sql import func
@@ -189,7 +190,8 @@ def _get_temp_rosters_for_projects(db: Session, pids: list[int], permanent_alloc
     }
     """
     from datetime import date, timedelta
-    from sqlalchemy import desc
+    from sqlalchemy import desc, func
+    from sqlalchemy.orm import load_only
     from app.models.daily_checkin import DailyCheckIn
     from app.models.leave import Leave
     from app.models.wfh import WFHRequest
@@ -197,9 +199,18 @@ def _get_temp_rosters_for_projects(db: Session, pids: list[int], permanent_alloc
 
     today = date.today()
     
-    # 1. Get latest checkins for active employees (strictly bounded to recent days to leverage the checkin_date B-Tree index!)
+    # 1. Get latest checkins for active employees (strictly bounded to recent days + column-projected!)
     latest_checkins = (
         db.query(DailyCheckIn)
+        .options(
+            load_only(
+                DailyCheckIn.employee_id,
+                DailyCheckIn.checkin_date,
+                DailyCheckIn.project_ids,
+                DailyCheckIn.work_mode,
+                DailyCheckIn.checked_out_at,
+            )
+        )
         .filter(DailyCheckIn.checkin_date >= today - timedelta(days=5))
         .distinct(DailyCheckIn.employee_id)
         .order_by(DailyCheckIn.employee_id, desc(DailyCheckIn.checkin_date))
@@ -222,57 +233,38 @@ def _get_temp_rosters_for_projects(db: Session, pids: list[int], permanent_alloc
         return {pid: {"temp_count": 0, "temp_roster": []} for pid in pids}
         
     emp_ids = [c.employee_id for c in relevant_checkins]
+
+    all_perm_emp_ids = set()
+    for allocs in permanent_allocs_by_project.values():
+        for a in allocs:
+            all_perm_emp_ids.add(a.employee_id)
+    combined_emp_ids = set(emp_ids) | all_perm_emp_ids
     
     # 2. Fetch employee baseline models and names
     emps = db.query(Employee.id, Employee.name, Employee.work_model, Employee.avatar_url, Employee.designation, Employee.status).filter(Employee.id.in_(emp_ids)).all()
     emp_map = {e.id: e for e in emps if e.status != "archived"}
 
-
-    
-    # 3. Fetch leaves for today for these employees
+    # 3. Single batched Leave query for both temp and permanent employees
     leaves = db.query(Leave.employee_id).filter(
-        Leave.employee_id.in_(emp_ids),
+        Leave.employee_id.in_(combined_emp_ids),
         Leave.start_date <= today,
         Leave.end_date >= today,
         Leave.status == "approved"
-    ).all()
+    ).all() if combined_emp_ids else []
     leave_emp_ids = {l.employee_id for l in leaves}
-    
-    # 4. Fetch WFH requests for today for these employees
-    from sqlalchemy import func
+    perm_leave_emp_ids = leave_emp_ids
+
+    # 4. Single batched WFH query for both temp and permanent employees
     wfhs = db.query(WFHRequest.employee_id).filter(
-        WFHRequest.employee_id.in_(emp_ids),
+        WFHRequest.employee_id.in_(combined_emp_ids),
         WFHRequest.wfh_date <= today,
         func.coalesce(WFHRequest.end_date, WFHRequest.wfh_date) >= today,
         WFHRequest.status == "approved"
-    ).all()
+    ).all() if combined_emp_ids else []
     wfh_emp_ids = {w.employee_id for w in wfhs}
+    perm_wfh_emp_ids = wfh_emp_ids
     
     results = {pid: {"temp_count": 0, "temp_roster": [], "permanent_locations": {}} for pid in pids}
-    
-    # Also fetch permanent locations for all involved employees
-    all_perm_emp_ids = set()
-    for allocs in permanent_allocs_by_project.values():
-        for a in allocs:
-            all_perm_emp_ids.add(a.employee_id)
-            
-    # Include their leaves/wfhs
-    from sqlalchemy import func
-    perm_leaves = db.query(Leave.employee_id).filter(
-        Leave.employee_id.in_(all_perm_emp_ids),
-        Leave.start_date <= today,
-        Leave.end_date >= today,
-        Leave.status == "approved"
-    ).all() if all_perm_emp_ids else []
-    perm_leave_emp_ids = {l.employee_id for l in perm_leaves}
-    
-    perm_wfhs = db.query(WFHRequest.employee_id).filter(
-        WFHRequest.employee_id.in_(all_perm_emp_ids),
-        WFHRequest.wfh_date <= today,
-        func.coalesce(WFHRequest.end_date, WFHRequest.wfh_date) >= today,
-        WFHRequest.status == "approved"
-    ).all() if all_perm_emp_ids else []
-    perm_wfh_emp_ids = {w.employee_id for w in perm_wfhs}
     
     perm_emps = db.query(Employee.id, Employee.work_model).filter(Employee.id.in_(all_perm_emp_ids)).all() if all_perm_emp_ids else []
     perm_emp_map = {e.id: e.work_model for e in perm_emps}
@@ -587,7 +579,7 @@ def create_project(
     payload: ProjectCreate,
     http_request: Request,
     background_tasks: BackgroundTasks,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     data = normalize_project_payload(payload.model_dump(), db)
@@ -721,8 +713,6 @@ def create_project(
     db.commit()
     db.refresh(project)
 
-    from app.services.project_cache import invalidate_projects_dropdown_cache
-    invalidate_projects_dropdown_cache()
 
     # Non-blocking background backfill: allocate any active pipeline candidates waiting for training
     is_training = (
@@ -767,7 +757,7 @@ def get_my_projects(
     cached_payload = my_projects_cache.get(employee_id)
     if cached_payload is not None:
         if response is not None:
-            response.headers["Cache-Control"] = "private, max-age=60"
+            response.headers["Cache-Control"] = "private, no-cache"
         return cached_payload
 
     today = date.today()
@@ -938,7 +928,7 @@ def get_my_projects(
         )
         my_projects_cache.set(employee_id, empty_resp)
         if response is not None:
-            response.headers["Cache-Control"] = "private, max-age=60"
+            response.headers["Cache-Control"] = "private, no-cache"
         return empty_resp
 
     # Index leaders by employee ID
@@ -1057,7 +1047,7 @@ def get_my_projects(
 
     my_projects_cache.set(employee_id, response_payload)
     if response is not None:
-        response.headers["Cache-Control"] = "private, max-age=60"
+        response.headers["Cache-Control"] = "private, no-cache"
     return response_payload
 
 
@@ -1088,16 +1078,17 @@ def get_projects_dropdown(
         s = search.strip().lower()
         items = [p for p in items if s in (p.get("name") or "").lower()]
 
-    # Allow private client caching for 60s to eliminate redundant roundtrips on rapid modal re-opens
+    # Must revalidate: a browser copy cannot be invalidated when a project changes. The server
+    # answers this from RAM, so asking again is cheap.
     if response is not None:
-        response.headers["Cache-Control"] = "private, max-age=60"
+        response.headers["Cache-Control"] = "private, no-cache"
 
     return items
 
 
 # ✅ LIST PROJECTS
-@router.get("", response_model=list[dict])
-def list_projects(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+@cached_get(router, "", response_model=list[dict])
+def list_projects(db: Session = Depends(get_db, scope="function"), current_user: User = Depends(get_current_user)):
     auth_ids = None
     if current_user.role in ("pm", "team_lead") and not project_scope.has_full_access(current_user):
         auth_ids = project_scope.get_authorized_project_ids(db, current_user)
@@ -1326,7 +1317,7 @@ def export_projects_excel(
     team_lead_id: str | None = None,
     recommendation: str | None = None,
     main_project_id: int | None = None,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     """Export filtered projects to Excel (.xlsx) matching the Projects cards."""
@@ -1427,7 +1418,7 @@ def export_projects_excel(
     return run_single_flight_export(flight_key, _produce)
 
 
-@router.get("/paginated", response_model=dict)
+@cached_get(router, "/paginated", response_model=dict)
 def list_projects_paginated(
     is_dashboard: bool = Query(False),
     page: int = Query(1, ge=1),
@@ -1442,7 +1433,7 @@ def list_projects_paginated(
     team_lead_id: str | None = None,
     recommendation: str | None = None,
     main_project_id: int | None = None,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user)
 ):
     filtered = _get_filtered_enriched_projects(
@@ -1486,9 +1477,9 @@ def list_projects_paginated(
 
 
 # ✅ PROJECT KPI
-@router.get("/kpi", response_model=dict)
+@cached_get(router, "/kpi", response_model=dict)
 def get_projects_kpi(
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user)
 ):
     filtered = _get_filtered_enriched_projects(db, current_user)
@@ -1562,7 +1553,7 @@ def get_projects_kpi(
 @router.get("/{project_id}", response_model=ProjectResponse)
 def get_project(
     project_id: int,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     project = db.query(Project).filter(Project.id == project_id).first()
@@ -1581,7 +1572,7 @@ def update_project(
     payload: ProjectUpdate,
     http_request: Request,
     background_tasks: BackgroundTasks,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     project = db.query(Project).filter(Project.id == project_id).first()
@@ -1949,8 +1940,6 @@ def update_project(
     db.commit()
     db.refresh(project)
 
-    from app.services.project_cache import invalidate_projects_dropdown_cache
-    invalidate_projects_dropdown_cache()
 
     # Non-blocking background backfill: allocate any active pipeline candidates waiting for training
     is_training = (
@@ -1969,7 +1958,7 @@ def update_project(
 def delete_project(
     project_id: int,
     http_request: Request,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin")),
 ):
     project = db.query(Project).filter(Project.id == project_id).first()
@@ -2060,6 +2049,4 @@ def delete_project(
     db.delete(project)
     db.commit()
 
-    from app.services.project_cache import invalidate_projects_dropdown_cache
-    invalidate_projects_dropdown_cache()
     return {"message": "Project deleted successfully"}

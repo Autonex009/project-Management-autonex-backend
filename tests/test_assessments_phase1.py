@@ -2200,12 +2200,19 @@ def test_member_picker_ttl_cache_and_no_main_project_join(http_env):
     assert len(body1["employees"]) == 1
     assert body1["daily_sheets"][0]["main_project_name"] is None
 
-    # Insert another employee; cached response returns same count until invalidated or TTL expires
+    # Unchanged data is served from the cache...
+    from app.api import clusters as clusters_api
+    with patch.object(clusters_api._MEMBER_PICKER_CACHE, "set") as rebuilt:
+        assert client.get("/api/clusters/member-picker-options").json() == body1
+        rebuilt.assert_not_called()
+
+    # ...but a committed change is visible on the very next request, with no TTL wait and no
+    # explicit invalidation.
     db.add(Employee(id=631, name="Uncached Two", email="c631@x.com", status="active", employee_type="Full-time"))
     db.commit()
     resp2 = client.get("/api/clusters/member-picker-options")
     assert resp2.status_code == 200
-    assert len(resp2.json()["employees"]) == 1
+    assert len(resp2.json()["employees"]) == 2
 
     invalidate_member_picker_cache()
     resp3 = client.get("/api/clusters/member-picker-options")

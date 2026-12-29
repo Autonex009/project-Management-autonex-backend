@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy.orm import Session
 
 from app.db.database import get_db
+from app.services.view_cache import cached_get
 from app.constants.badges_catalog import BADGE_CATALOG, VALID_BADGE_CODES
 
 from app.models.employee import Employee
@@ -33,12 +34,14 @@ def _badge_name(code: str) -> Optional[str]:
     return item["name"] if item else None
 
 
-def _enrich_badge(db: Session, badge: EmployeeBadge) -> dict:
-    employee = db.query(Employee).filter(Employee.id == badge.employee_id).first()
+def _enrich_badge(db: Session, badge: EmployeeBadge, employee_name: Optional[str] = None) -> dict:
+    if employee_name is None:
+        row = db.query(Employee.name).filter(Employee.id == badge.employee_id).first()
+        employee_name = row[0] if row else None
     return {
         "id": badge.id,
         "employee_id": badge.employee_id,
-        "employee_name": employee.name if employee else None,
+        "employee_name": employee_name,
         "badge_code": badge.badge_code,
         "badge_name": _badge_name(badge.badge_code),
         "period_start": badge.period_start,
@@ -53,13 +56,15 @@ def _enrich_badge(db: Session, badge: EmployeeBadge) -> dict:
     }
 
 
-def _enrich_log(db: Session, log: EmployeeBadgeLog) -> dict:
-    employee = db.query(Employee).filter(Employee.id == log.employee_id).first()
+def _enrich_log(db: Session, log: EmployeeBadgeLog, employee_name: Optional[str] = None) -> dict:
+    if employee_name is None:
+        row = db.query(Employee.name).filter(Employee.id == log.employee_id).first()
+        employee_name = row[0] if row else None
     return {
         "id": log.id,
         "employee_badge_id": log.employee_badge_id,
         "employee_id": log.employee_id,
-        "employee_name": employee.name if employee else None,
+        "employee_name": employee_name,
         "badge_code": log.badge_code,
         "badge_name": _badge_name(log.badge_code),
         "action": log.action,
@@ -76,11 +81,11 @@ def get_badge_catalog(current_user: User = Depends(get_current_user)):
     return list(BADGE_CATALOG.values())
 
 
-@router.get("/employee-badges/by-employee/{employee_id}", response_model=List[dict])
+@cached_get(router, "/employee-badges/by-employee/{employee_id}", response_model=List[dict])
 def list_badges_by_employee(
     employee_id: int,
     status: Optional[str] = Query(None, description="active | expired | revoked"),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     employee = db.query(Employee).filter(Employee.id == employee_id).first()
@@ -99,13 +104,15 @@ def list_badges_by_employee(
         query = query.filter(~EmployeeBadge.badge_code.in_(NEVER_EXPIRE_CODES))
 
     badges = query.order_by(EmployeeBadge.awarded_at.desc(), EmployeeBadge.id.desc()).all()
-    return [_enrich_badge(db, b) for b in badges]
+    return [_enrich_badge(db, b, employee_name=employee.name) for b in badges]
 
 
-@router.get("/employee-badge-logs", response_model=List[dict])
+@cached_get(router, "/employee-badge-logs", response_model=List[dict])
 def list_badge_logs(
     employee_id: Optional[int] = None,
-    db: Session = Depends(get_db),
+    limit: Optional[int] = Query(None, ge=1, le=500, description="Omit for the full history"),
+    offset: int = Query(0, ge=0),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     query = db.query(EmployeeBadgeLog)
@@ -118,15 +125,26 @@ def list_badge_logs(
             raise HTTPException(status_code=403, detail="Access denied")
         query = query.filter(EmployeeBadgeLog.employee_id == current_user.employee_id)
 
-    logs = query.order_by(EmployeeBadgeLog.created_at.desc(), EmployeeBadgeLog.id.desc()).all()
-    return [_enrich_log(db, row) for row in logs]
+    query = query.order_by(EmployeeBadgeLog.created_at.desc(), EmployeeBadgeLog.id.desc())
+    # Direct (non-HTTP) callers get FastAPI's Query objects as defaults, hence the type checks.
+    if isinstance(offset, int) and offset:
+        query = query.offset(offset)
+    if isinstance(limit, int):
+        query = query.limit(limit)
+    logs = query.all()
+    emp_ids = list({row.employee_id for row in logs if row.employee_id})
+    emp_names = (
+        dict(db.query(Employee.id, Employee.name).filter(Employee.id.in_(emp_ids)).all())
+        if emp_ids else {}
+    )
+    return [_enrich_log(db, row, employee_name=emp_names.get(row.employee_id)) for row in logs]
 
 
 @router.post("/employee-badges", response_model=dict)
 def create_employee_badge(
     payload: EmployeeBadgeCreate,
     http_request: Request,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin")),
 ):
     if payload.badge_code not in VALID_BADGE_CODES:
@@ -184,7 +202,7 @@ def create_employee_badge(
 def revoke_employee_badge(
     badge_id: int,
     http_request: Request,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin")),
 ):
     badge = db.query(EmployeeBadge).filter(EmployeeBadge.id == badge_id).first()
@@ -219,7 +237,7 @@ def revoke_employee_badge(
 
 @router.post("/badges/expire")
 def run_badge_expiry(
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin")),
 ):
     count = expire_due_badges(db)

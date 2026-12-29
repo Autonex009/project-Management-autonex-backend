@@ -655,7 +655,7 @@ def _build_employee_row(emp: Employee, approved_leaves: list, working_days: int,
 @router.get("/preview")
 def preview_payroll(
     month: str = Query(..., description="YYYY-MM"),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
 ):
     """
     Compute salary for the month from the `salary` table (the Pay tab), for every
@@ -953,7 +953,7 @@ class SavePayrollBody(BaseModel):
 @router.post("/save")
 def save_payroll(
     body: SavePayrollBody,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user)
 ):
     """
@@ -1095,7 +1095,7 @@ class ReopenPayrollBody(BaseModel):
 @router.post("/reopen")
 def reopen_payroll(
     body: ReopenPayrollBody,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user)
 ):
     """Undo a finalize: unlock the month back to draft, changing NO figures.
@@ -1157,7 +1157,7 @@ def reopen_payroll(
 @router.delete("/run")
 def discard_payroll_run(
     month: str = Query(..., description="YYYY-MM"),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user)
 ):
     """Discard a payroll run entirely — DESTRUCTIVE, and not the undo.
@@ -1219,7 +1219,7 @@ def discard_payroll_run(
 
 
 @router.get("/runs")
-def list_payroll_runs(db: Session = Depends(get_db)):
+def list_payroll_runs(db: Session = Depends(get_db, scope="function")):
     """List all historical payroll runs."""
     runs = db.query(PayrollRun).order_by(PayrollRun.month.desc()).all()
     return {
@@ -1242,7 +1242,7 @@ def list_payroll_runs(db: Session = Depends(get_db)):
 @router.get("/saved")
 def get_saved_payroll(
     month: str = Query(..., description="YYYY-MM"),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
 ):
     """Retrieve a saved/finalized payroll run with full calculations."""
     run = db.query(PayrollRun).filter(PayrollRun.month == month).first()
@@ -1256,7 +1256,7 @@ def get_saved_payroll(
 @router.get("/export.csv")
 def export_payroll_csv(
     month: str = Query(..., description="YYYY-MM"),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
 ):
     """Download the payroll summary as a CSV file."""
     data = preview_payroll(month=month, db=db)
@@ -1318,7 +1318,7 @@ def _salary_record(emp: Employee) -> dict:
 
 
 @router.get("/salaries")
-def list_salaries(db: Session = Depends(get_db)):
+def list_salaries(db: Session = Depends(get_db, scope="function")):
     """List active employees with their ground-truth monthly base salary.
 
     `encryption_enabled` tells the UI whether the server can persist salaries
@@ -1345,7 +1345,7 @@ class SalaryUpdateIn(BaseModel):
 def update_salary(
     employee_id: int, 
     body: SalaryUpdateIn, 
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user)
 ):
     """Set an employee's monthly base salary (the ground-truth Pay record).
@@ -1492,7 +1492,7 @@ def _ensure_salary_rows_for_active_employees(db: Session) -> int:
 
 
 @router.get("/salary-records")
-def list_salary_records(db: Session = Depends(get_db)):
+def list_salary_records(db: Session = Depends(get_db, scope="function")):
     """List every active employee, matched to their salary row where one exists.
 
     Matches by employee_id first, falling back to normalized name.
@@ -1574,7 +1574,7 @@ class SalaryRecordCreateIn(BaseModel):
 @router.post("/salary-records")
 def create_salary_record(
     body: SalaryRecordCreateIn, 
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user)
 ):
     """Create a salary row for an active employee who doesn't have one yet.
@@ -1646,7 +1646,7 @@ class SalaryRecordUpdateIn(BaseModel):
 def update_salary_record(
     record_id: int, 
     body: SalaryRecordUpdateIn, 
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user)
 ):
     """Edit a salary row's monthly base pay (and optional bonus).
@@ -1698,7 +1698,7 @@ class SalaryStatusIn(BaseModel):
 def set_salary_record_status(
     record_id: int, 
     body: SalaryStatusIn, 
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user)
 ):
     """Toggle a salary row Active/Inactive. Inactive rows drop out of Monthly Pay."""

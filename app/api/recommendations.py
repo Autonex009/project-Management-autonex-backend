@@ -14,7 +14,7 @@ router = APIRouter(prefix="/api/recommendations", tags=["recommendations"], depe
 
 
 @router.get("/project/{project_id}")
-def get_project_recommendations(project_id: int, db: Session = Depends(get_db)):
+def get_project_recommendations(project_id: int, db: Session = Depends(get_db, scope="function")):
     """
     Get detailed capacity analysis and recommendations for a specific project.
     
@@ -39,7 +39,7 @@ def get_project_recommendations(project_id: int, db: Session = Depends(get_db)):
 
 
 @router.get("/dashboard")
-def get_dashboard_recommendations(db: Session = Depends(get_db)):
+def get_dashboard_recommendations(db: Session = Depends(get_db, scope="function")):
     """
     Get capacity overview for all active projects.
     Suitable for dashboard display with projects grouped by status.
@@ -52,7 +52,7 @@ def get_dashboard_recommendations(db: Session = Depends(get_db)):
 def get_project_timeline(
     project_id: int,
     include_daily: bool = False,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db, scope="function")
 ):
     """
     Get detailed timeline analysis for a project.

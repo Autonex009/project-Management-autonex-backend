@@ -5,7 +5,7 @@ Implements business logic for allocation validation including:
 - Double-booking detection across projects
 - Leave conflict detection (approved leave blocks assignment)
 """
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only
 from sqlalchemy import and_, or_
 from datetime import date
 from typing import List, Optional, Dict, Any
@@ -395,7 +395,9 @@ def get_all_employees_allocation_status(
     Get allocation status for all (or all active) employees.
     Two queries total regardless of employee count.
     """
-    query = db.query(Employee)
+    query = db.query(Employee).options(
+        load_only(Employee.id, Employee.name, Employee.working_hours_per_day)
+    )
     if active_only:
         query = query.filter(Employee.status == "active")
     employees = query.all()
@@ -408,6 +410,14 @@ def get_all_employees_allocation_status(
     # One query for every relevant allocation
     all_allocations = (
         db.query(Allocation)
+        .options(
+            load_only(
+                Allocation.id,
+                Allocation.employee_id,
+                Allocation.total_daily_hours,
+                Allocation.weekly_hours_allocated,
+            )
+        )
         .filter(
             Allocation.employee_id.in_(employee_ids),
             Allocation.is_active == True,

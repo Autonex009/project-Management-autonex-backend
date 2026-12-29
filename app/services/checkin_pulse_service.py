@@ -26,6 +26,7 @@ from app.models.daily_checkin import DailyCheckIn
 from app.models.employee import Employee
 from app.models.leave import Leave
 from app.models.wfh import WFHRequest
+from app.services import cache_sync
 from app.services.project_cache import InMemoryTTLCache, get_redis_client
 
 logger = logging.getLogger(__name__)
@@ -34,7 +35,8 @@ IST = ZoneInfo("Asia/Kolkata")
 TARGET_CHECKIN_MINUTES = 9 * 60 + 30  # 09:30 AM IST (570 minutes past midnight)
 
 # L1 RAM Caches with tab-specific natural TTLs
-_pulse_l1_cache = InMemoryTTLCache(ttl_seconds=30.0, max_size=500)
+_PULSE_TABLES = ("employees", "allocations", "leaves", "wfh_requests", "daily_checkins")
+_pulse_l1_cache = InMemoryTTLCache(ttl_seconds=30.0, max_size=500, tables=_PULSE_TABLES)
 
 # Per-key locks to prevent cache stampedes without blocking other tabs
 _flight_locks: dict[str, threading.Lock] = {}
@@ -83,6 +85,8 @@ def record_employee_nudged_today(employee_id: int, target_date: Optional[date] =
             redis_client.expire(key, 86400 * 2)
         except Exception as exc:
             logger.debug("Redis record nudge failed: %s", exc)
+    # Reminders are not in the database, so no commit reports them. "Attention" shows them.
+    invalidate_checkin_pulse_cache(target_date, tabs=["attention"])
 
 
 def record_multiple_employees_nudged_today(employee_ids: Set[int], target_date: Optional[date] = None) -> None:
@@ -103,6 +107,7 @@ def record_multiple_employees_nudged_today(employee_ids: Set[int], target_date: 
             redis_client.expire(key, 86400 * 2)
         except Exception as exc:
             logger.debug("Redis record multiple nudges failed: %s", exc)
+    invalidate_checkin_pulse_cache(target_date, tabs=["attention"])
 
 
 def get_nudged_employee_ids_today(target_date: Optional[date] = None) -> Set[int]:
@@ -182,9 +187,8 @@ def invalidate_checkin_pulse_cache(
     end_date: Optional[date] = None,
     tabs: Optional[List[str]] = None,
 ) -> None:
-    """Invalidate pulse cache in RAM and Redis.
-    On check-in, only 'overview' and 'timing' are invalidated.
-    'attention' (30-day heavy analytics) is NEVER invalidated on check-ins!
+    """Invalidate pulse cache in RAM and Redis, for changes the database does not record.
+    Commits to _PULSE_TABLES need no call: they make the old entries unreachable themselves.
     """
     today = _get_ist_today()
     if isinstance(target_date, str):
@@ -232,17 +236,10 @@ def invalidate_checkin_pulse_cache(
                 for k in keys_to_del:
                     _pulse_l1_cache._cache.pop(k, None)
 
-    # 2. Clear targeted tabs from Redis
-    redis_client = get_redis_client()
-    if redis_client:
-        try:
-            for d in dates_to_invalidate:
-                d_str = d.isoformat()
-                for tab in target_tabs:
-                    for key in redis_client.scan_iter(f"{PULSE_REDIS_KEY_PREFIX}:{tab}:*:{d_str}*"):
-                        redis_client.delete(key)
-        except Exception as exc:
-            logger.debug("Redis pulse invalidation error: %s", exc)
+    # 2. Make the shared copies unreachable. A version bump is one round trip, where finding
+    # the keys meant a SCAN over all of Redis, and it also covers a result still being
+    # computed from before this change.
+    cache_sync.bump(*(f"pulse_{tab}" for tab in target_tabs))
 
 
 def _get_working_days_back(target_date: date, count: int = 5) -> List[date]:
@@ -777,11 +774,12 @@ def get_pulse_data_cached(
     today_str = today.isoformat()
     scope_key = _build_scope_key(scoped_employee_ids)
 
-    # Clean, simple deterministic key (No version counters needed!)
-    cache_key = f"{PULSE_REDIS_KEY_PREFIX}:{tab}:{scope_key}:{today_str}"
+    # The RAM cache checks table versions itself; the Redis key has to carry them.
+    ram_key = f"{PULSE_REDIS_KEY_PREFIX}:{tab}:{scope_key}:{today_str}"
+    cache_key = f"{ram_key}:{cache_sync.token(*_PULSE_TABLES, f'pulse_{tab}')}"
 
     # 1. Tier 1: In-process RAM (< 0.001 ms)
-    val = _pulse_l1_cache.get(cache_key)
+    val = _pulse_l1_cache.get(ram_key)
     if val is not None:
         return val
 
@@ -794,16 +792,16 @@ def get_pulse_data_cached(
             cached_json = redis_client.get(cache_key)
             if cached_json:
                 data = json.loads(cached_json)
-                _pulse_l1_cache.set(cache_key, data, ttl=ttl)
+                _pulse_l1_cache.set(ram_key, data, ttl=ttl)
                 return data
         except Exception as e:
             logger.debug("Redis read error: %s", e)
 
     # 3. Tier 3: Compute with per-key lock (Overview NEVER waits for Attention!)
-    lock = _get_key_lock(cache_key)
+    lock = _get_key_lock(ram_key)
     with lock:
         # Re-check RAM after acquiring lock
-        val = _pulse_l1_cache.get(cache_key)
+        val = _pulse_l1_cache.get(ram_key)
         if val is not None:
             return val
 
@@ -813,7 +811,7 @@ def get_pulse_data_cached(
                 cached_json = redis_client.get(cache_key)
                 if cached_json:
                     data = json.loads(cached_json)
-                    _pulse_l1_cache.set(cache_key, data, ttl=ttl)
+                    _pulse_l1_cache.set(ram_key, data, ttl=ttl)
                     return data
             except Exception:
                 pass
@@ -827,8 +825,10 @@ def get_pulse_data_cached(
         else:
             raise ValueError(f"Unknown pulse tab: {tab}")
 
-        # Store in RAM with tab-specific natural TTL
-        _pulse_l1_cache.set(cache_key, res, ttl=ttl)
+        # Store in RAM with tab-specific natural TTL, unless a check-in landed while we were
+        # computing: that would bring the pre-check-in numbers back.
+        if cache_key.endswith(cache_sync.token(*_PULSE_TABLES, f"pulse_{tab}")):
+            _pulse_l1_cache.set(ram_key, res, ttl=ttl)
 
         # Store in Redis
         if redis_client:

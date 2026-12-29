@@ -68,7 +68,7 @@ def get_guidelines_page(
     main_project_id: Optional[int] = Query(None),
     sub_project_id: Optional[int] = Query(None),
     uploaded_by: Optional[int] = Query(None),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
 ):
     """Server-side paginated, joined, and searched Guidelines listing.
     Must stay registered before /{guideline_id} — otherwise FastAPI tries to
@@ -81,7 +81,7 @@ def get_guidelines_page(
 
 @router.get("/for-me", response_model=List[GuidelineResponse])
 def list_guidelines_for_me(
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     """Guidelines for projects the logged-in employee is allocated to.
@@ -164,7 +164,7 @@ def list_guidelines(
     main_project_id: Optional[int] = None,
     sub_project_id: Optional[int] = None,
     uploaded_by: Optional[int] = None,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
 ):
     from app.models.parent_project import MainProject
     from app.models.project import Project
@@ -206,7 +206,7 @@ def list_guidelines(
 
 
 @router.get("/{guideline_id}", response_model=GuidelineResponse)
-def get_guideline(guideline_id: int, db: Session = Depends(get_db)):
+def get_guideline(guideline_id: int, db: Session = Depends(get_db, scope="function")):
     from app.models.parent_project import MainProject
     from app.models.project import Project
 
@@ -243,7 +243,7 @@ def get_guideline(guideline_id: int, db: Session = Depends(get_db)):
 def create_guideline(
     payload: GuidelineCreate,
     http_request: Request,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "pm")),
 ):
     # uploaded_by is overwritten with the session user: it is the record of who put
@@ -273,21 +273,21 @@ def create_guideline(
 
 
 @router.post("/upload", response_model=GuidelineResponse)
-async def upload_guideline(
+def upload_guideline(
     request: Request,
     file: UploadFile = File(...),
     title: Optional[str] = Form(None),
     main_project_id: Optional[int] = Form(None),
     sub_project_id: Optional[int] = Form(None),
     uploaded_by: Optional[int] = Form(None, deprecated=True),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "pm")),
 ):
     original_name = Path(file.filename or "").name
     if not original_name:
         raise HTTPException(status_code=400, detail="File name is required")
 
-    file_bytes = await file.read()
+    file_bytes = file.file.read()
     if not file_bytes:
         raise HTTPException(status_code=400, detail="Uploaded file is empty")
 
@@ -345,7 +345,7 @@ async def upload_guideline(
 def update_guideline(
     guideline_id: int,
     payload: GuidelineUpdate,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "pm")),
 ):
     guideline = db.query(Guideline).filter(Guideline.id == guideline_id).first()
@@ -364,7 +364,7 @@ def update_guideline(
 def delete_guideline(
     guideline_id: int,
     http_request: Request,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "pm")),
 ):
     guideline = db.query(Guideline).filter(Guideline.id == guideline_id).first()
