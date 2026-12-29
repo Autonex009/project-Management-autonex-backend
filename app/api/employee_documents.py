@@ -446,7 +446,6 @@ def employee_document_history(
 def _bg_bulk_generate_docs(employee_id: int, user_id: int):
     """Background worker for bulk document generation."""
     from app.db.database import SessionLocal
-    from app.services.document_generator import generate_document
     from app.services import audit_service
     
     GENERATABLE = [
