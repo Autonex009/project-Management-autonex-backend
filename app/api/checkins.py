@@ -30,6 +30,7 @@ from app.schemas.checkin import (
     CheckInCreate,
     CheckOutUpdate,
     CheckInResponse,
+    MyMonthCheckIns,
     TodayCheckInStatus,
     TeamCheckInRow,
     PaginatedTeamCheckIns,
@@ -505,13 +506,17 @@ def nudge_unaccounted_employee(
     )
 
 
-@router.get("/today", response_model=TodayCheckInStatus)
+@cached_get(
+    router,
+    "/today",
+    owners={"daily_checkins": lambda args: args["current_user"].employee_id},
+    headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"},
+    response_model=TodayCheckInStatus,
+)
 def get_today_status(
-    response: Response,
     db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
-    response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
     employee_id = _require_employee(current_user)
     today = _get_ist_today()
 
@@ -550,6 +555,42 @@ def get_today_status(
         project_options=project_options,
         suggested_work_mode="WFH" if has_approved_wfh else "WFO",
         is_weekend_or_holiday=is_weekend_or_holiday(today),
+    )
+
+
+@cached_get(
+    router,
+    "/my-month",
+    owners={"daily_checkins": lambda args: args["current_user"].employee_id},
+    headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"},
+    response_model=MyMonthCheckIns,
+)
+def get_my_month_checkins(
+    month_year: str,
+    db: Session = Depends(get_db, scope="function"),
+    current_user: User = Depends(get_current_user),
+):
+    """The caller's own check-in dates for a month ("YYYY-MM"). It never returns anyone else's."""
+    employee_id = _require_employee(current_user)
+    try:
+        start = datetime.strptime(month_year, "%Y-%m").date()
+        end = start.replace(day=calendar.monthrange(start.year, start.month)[1])
+    except ValueError:
+        raise HTTPException(status_code=400, detail="month_year must look like 2026-01.")
+
+    rows = (
+        db.query(DailyCheckIn.checkin_date, DailyCheckIn.work_mode)
+        .filter(
+            DailyCheckIn.employee_id == employee_id,
+            DailyCheckIn.checkin_date >= start,
+            DailyCheckIn.checkin_date <= end,
+        )
+        .order_by(DailyCheckIn.checkin_date)
+        .all()
+    )
+    return MyMonthCheckIns(
+        month_year=start.strftime("%Y-%m"),
+        days=[{"date": day, "work_mode": mode} for day, mode in rows],
     )
 
 
