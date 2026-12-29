@@ -10,6 +10,7 @@ inbox. Remove the parameter once the frontend stops sending it.
 """
 from fastapi import APIRouter, Depends, HTTPException, Query
 from app.services.auth_service import get_current_user
+from app.services.view_cache import cached_get
 from sqlalchemy.orm import Session
 from pydantic import BaseModel
 from typing import List, Optional
@@ -20,6 +21,9 @@ from app.models.notification import Notification
 from app.models.user import User
 
 router = APIRouter(prefix="/api/notifications", tags=["notifications"], dependencies=[Depends(get_current_user)])
+
+# Both cached lists read the caller's own notifications only.
+_OWN = {"notifications": lambda args: args["current_user"].id}
 
 
 class NotificationResponse(BaseModel):
@@ -36,18 +40,26 @@ class NotificationResponse(BaseModel):
 
 
 
-@router.get("/unread-summary")
+@cached_get(router, "/unread-summary", owners=_OWN)
 def get_unread_summary(
     db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
 ):
     """Return the unread count and the 5 most recent notifications for the bell dropdown."""
-    count = db.query(Notification).filter(
+    from sqlalchemy import func
+    count = db.query(func.count(Notification.id)).filter(
         Notification.user_id == current_user.id,
         Notification.is_read == False,
-    ).count()
+    ).scalar() or 0
 
-    latest = db.query(Notification).filter(
+    latest = db.query(
+        Notification.id,
+        Notification.title,
+        Notification.message,
+        Notification.type,
+        Notification.is_read,
+        Notification.created_at,
+    ).filter(
         Notification.user_id == current_user.id
     ).order_by(Notification.created_at.desc()).limit(5).all()
 
@@ -55,17 +67,17 @@ def get_unread_summary(
         "unread_count": count,
         "latest": [
             {
-                "id": n.id,
-                "title": n.title,
-                "message": n.message,
-                "type": n.type,
-                "is_read": n.is_read,
-                "created_at": n.created_at.isoformat() if n.created_at else None
+                "id": n[0],
+                "title": n[1],
+                "message": n[2],
+                "type": n[3],
+                "is_read": n[4],
+                "created_at": n[5].isoformat() if n[5] else None
             } for n in latest
         ]
     }
 
-@router.get("", response_model=List[NotificationResponse])
+@cached_get(router, "", owners=_OWN, response_model=List[NotificationResponse])
 def get_notifications(
     user_id: Optional[int] = Query(default=None, deprecated=True),
     db: Session = Depends(get_db, scope="function"),
