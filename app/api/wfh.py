@@ -1,15 +1,16 @@
-from app.services.checkin_pulse_service import invalidate_checkin_pulse_cache
 """WFH (Work From Home) request management API."""
 import logging
 from datetime import date, timedelta
 from typing import List, Optional
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import BackgroundTasks, APIRouter, Depends, HTTPException, Query, Request
 from app.services.auth_service import get_current_user, has_team_read, require_role
+from app.services.view_cache import cached_get
+from app.utils.after_response import after_response
 from app.services import audit_service, project_scope
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only
 from pydantic import BaseModel, Field, validator
 from app.utils.business_time import today_ist
-from app.db.database import get_db
+from app.db.database import get_db, release_connection
 from app.models.wfh import WFHRequest
 from app.models.employee import Employee
 from app.models.user import User
@@ -29,7 +30,7 @@ def is_privileged_actor(user) -> bool:
     """Admin / HR / PM / Team Lead may backdate and bypass slot timing rules."""
     return getattr(user, "role", None) in ("admin", "hr", "pm", "team_lead")
 
-@router.get("/today-ids")
+@cached_get(router, "/today-ids")
 def get_wfh_today_ids(db: Session = Depends(get_db, scope="function")):
     """Ultra-lightweight endpoint returning only employee IDs WFH today."""
     today = today_ist()
@@ -245,7 +246,7 @@ def _apply_wfh_privacy_filter(requests, current_user: User, db: Session, exclude
         return filtered
     return requests
 
-@router.get("/page")
+@cached_get(router, "/page")
 def get_wfh_page(
     page: int = Query(1, ge=1),
     page_size: int = Query(10, ge=1, le=100),
@@ -300,21 +301,18 @@ def get_wfh_page(
 
     exclude_self_flag = (employee_id is None) and current_user.role in ('pm', 'team_lead')
     q = _apply_wfh_privacy_query_filter(q, current_user, db, exclude_self=exclude_self_flag)
-    candidates = q.order_by(WFHRequest.wfh_date.desc()).all()
-
-    if sort in ("asc", "desc"):
-        reverse = sort == "desc"
-        candidates.sort(
-            key=lambda r: (r.wfh_date.isoformat() if r.wfh_date else ""),
-            reverse=reverse,
-        )
-
-    total = len(candidates)
-    start = (page - 1) * page_size
-    page_items = candidates[start : start + page_size]
+    by_date = WFHRequest.wfh_date.asc() if sort == "asc" else WFHRequest.wfh_date.desc()
+    # id breaks ties, so a row can't appear on two pages or on none.
+    page_items = q.order_by(by_date, WFHRequest.id.desc()).offset((page - 1) * page_size).limit(page_size).all()
+    if page == 1 and len(page_items) < page_size:
+        total = len(page_items)
+    else:
+        total = q.count()
 
     emp_ids = list({r.employee_id for r in page_items})
-    employees = {e.id: e for e in db.query(Employee).filter(Employee.id.in_(emp_ids)).all()}
+    employees = {
+        e.id: e for e in db.query(Employee.id, Employee.name).filter(Employee.id.in_(emp_ids)).all()
+    }
     approver_names = _approver_names(db, page_items)
 
     items = [
@@ -335,7 +333,7 @@ def get_wfh_page(
     }
 # ── Endpoints ─────────────────────────────────────────────────────────────────
 
-@router.get("", response_model=List[WFHResponse])
+@cached_get(router, "", response_model=List[WFHResponse])
 def get_wfh_requests(
     employee_id: Optional[int] = Query(None),
     month: Optional[str] = Query(None, description="YYYY-MM"),
@@ -376,8 +374,17 @@ def get_wfh_requests(
     q = _apply_wfh_privacy_query_filter(q, current_user, db, exclude_self=exclude_self_flag)
     requests = q.order_by(WFHRequest.wfh_date.desc()).all()
 
-    emp_ids = list({r.employee_id for r in requests})
-    employees = {e.id: e for e in db.query(Employee).filter(Employee.id.in_(emp_ids)).all()}
+    emp_ids = list({r.employee_id for r in requests if r.employee_id})
+    employees = (
+        {
+            e.id: e
+            for e in db.query(Employee)
+            .options(load_only(Employee.id, Employee.name))
+            .filter(Employee.id.in_(emp_ids))
+            .all()
+        }
+        if emp_ids else {}
+    )
     # Batched rather than per-row: this builds a whole table, and _build_response's
     # single lookup would become one query per request.
     approver_names = _approver_names(db, requests)
@@ -401,10 +408,33 @@ def get_wfh_requests(
     return result
 
 
+def _send_wfh_request_to_pms(wfh_id: int, messages: list[dict]) -> None:
+    """Background: DM each manager, then remember the messages so later changes can edit them."""
+    from app.db.database import SessionLocal
+
+    sent = [try_send_pm_wfh_request_message(**message) for message in messages]
+    sent = [(ts, channel) for ts, channel in sent if ts and channel]
+    if not sent:
+        return
+    db = SessionLocal()
+    try:
+        db.query(WFHRequest).filter(WFHRequest.id == wfh_id).update({
+            "slack_pm_message_ts": ",".join(ts for ts, _ in sent),
+            "slack_pm_channel_id": ",".join(channel for _, channel in sent),
+        })
+        db.commit()
+    except Exception as exc:
+        db.rollback()
+        logger.warning("Could not store Slack message ids for WFH %s: %s", wfh_id, exc)
+    finally:
+        db.close()
+
+
 @router.post("", response_model=WFHResponse, status_code=201)
 def create_wfh_request(
     payload: WFHCreate,
     http_request: Request,
+    background_tasks: BackgroundTasks = None,
     db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user)
 ):
@@ -513,8 +543,8 @@ def create_wfh_request(
 
     notified_user_ids: set[int] = set()
     duration_days = sum(1 for i in range((end_date - req.wfh_date).days + 1) if (req.wfh_date + timedelta(days=i)).weekday() < 5)
-    ts_list = []
-    ch_list = []
+    messages: list[dict] = []
+    balances_text = get_wfh_balances_text(db, employee) if pm_targets else ""
 
     for target in pm_targets:
         # In-app notification for PM
@@ -533,7 +563,7 @@ def create_wfh_request(
         # Slack DM for PM
         pm_slack_id = target.get("pm_slack_user_id")
         if pm_slack_id:
-            ts, ch = try_send_pm_wfh_request_message(
+            messages.append(dict(
                 pm_slack_user_id=pm_slack_id,
                 pm_name=getattr(target["pm_employee"], "name", "PM"),
                 employee_name=employee.name,
@@ -546,17 +576,9 @@ def create_wfh_request(
                 impacted_projects=target.get("impacted_projects", []),
                 wfh_id=req.id,
                 exceeds_limit=req.flagged or False,
-                wfh_balances_text=get_wfh_balances_text(db, employee),
+                wfh_balances_text=balances_text,
                 exceeds_limit_text=f"{req._exceeds_msg} (Approval requires a mandatory remark)." if getattr(req, '_exceeds_msg', None) else None,
-            )
-            if ts and ch:
-                ts_list.append(ts)
-                ch_list.append(ch)
-
-    if ts_list:
-        req.slack_pm_message_ts = ",".join(ts_list)
-        req.slack_pm_channel_id = ",".join(ch_list)
-        db.commit()
+            ))
 
     # Admins: as a fallback when nobody else resolved, and additionally for a team lead's
     # own request, which is theirs to countersign alongside the program manager.
@@ -590,7 +612,8 @@ def create_wfh_request(
                     "wfh_applied",
                 )
     db.commit()
-    invalidate_checkin_pulse_cache(req.wfh_date, getattr(req, "end_date", req.wfh_date))
+    if messages:
+        after_response(background_tasks, _send_wfh_request_to_pms, req.id, messages)
 
     return _build_response(req, db)
 
@@ -601,6 +624,7 @@ def approve_wfh(
     http_request: Request,
     approved_by: int = Query(0, deprecated=True),
     body: WFHApproveBody = WFHApproveBody(),
+    background_tasks: BackgroundTasks = None,
     db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "pm")),
 ):
@@ -660,7 +684,9 @@ def approve_wfh(
             "wfh_approved")
         db.commit()
 
-    try_send_wfh_status_message(
+    after_response(
+        background_tasks,
+        try_send_wfh_status_message,
         employee_email=employee.email if employee else "unknown",
         employee_name=employee.name if employee else "unknown",
         start_date=req.wfh_date.isoformat(),
@@ -670,7 +696,6 @@ def approve_wfh(
     )
 
     trigger_wfh_revalidation(employee.id if employee else req.employee_id)
-    invalidate_checkin_pulse_cache(req.wfh_date, getattr(req, "end_date", req.wfh_date))
     return {"message": "WFH request approved", "wfh_id": wfh_id, "status": "approved"}
 
 
@@ -680,6 +705,7 @@ def reject_wfh(
     http_request: Request,
     approved_by: int = Query(0, deprecated=True),
     body: WFHApproveBody = WFHApproveBody(),
+    background_tasks: BackgroundTasks = None,
     db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "pm")),
 ):
@@ -730,7 +756,9 @@ def reject_wfh(
             "wfh_rejected")
         db.commit()
 
-    try_send_wfh_status_message(
+    after_response(
+        background_tasks,
+        try_send_wfh_status_message,
         employee_email=employee.email if employee else "unknown",
         employee_name=employee.name if employee else "unknown",
         start_date=req.wfh_date.isoformat(),
@@ -739,7 +767,6 @@ def reject_wfh(
         approved=False,
     )
 
-    invalidate_checkin_pulse_cache(req.wfh_date, getattr(req, "end_date", req.wfh_date))
     return {"message": "WFH request rejected", "wfh_id": wfh_id, "status": "rejected"}
 
 
@@ -815,7 +842,6 @@ def undo_reject_wfh(
             "wfh_applied")
         db.commit()
 
-    invalidate_checkin_pulse_cache(req.wfh_date, getattr(req, "end_date", req.wfh_date))
     return {"message": "WFH request reopened", "wfh_id": wfh_id, "status": "pending"}
 
 
@@ -874,7 +900,6 @@ def undo_approve_wfh(
             "wfh_applied")
         db.commit()
 
-    invalidate_checkin_pulse_cache(req.wfh_date, getattr(req, "end_date", req.wfh_date))
     return {"message": "WFH approval revoked, reverted to pending", "wfh_id": wfh_id, "status": "pending"}
 
 
@@ -957,7 +982,6 @@ def update_wfh_request(
     )
     db.commit()
     db.refresh(req)
-    invalidate_checkin_pulse_cache(req.wfh_date, getattr(req, "end_date", req.wfh_date))
     return _build_response(req, db)
 
 
@@ -965,6 +989,7 @@ def update_wfh_request(
 def delete_wfh(
     wfh_id: int,
     http_request: Request,
+    background_tasks: BackgroundTasks = None,
     db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user)
 ):
@@ -1007,12 +1032,10 @@ def delete_wfh(
         tss = req.slack_pm_message_ts.split(",")
         chs = req.slack_pm_channel_id.split(",")
         for ts, ch in zip(tss, chs):
-            try_overwrite_deleted_message(ch, ts)
+            after_response(background_tasks, try_overwrite_deleted_message, ch, ts)
 
-    del_s, del_e = req.wfh_date, getattr(req, "end_date", req.wfh_date)
     db.delete(req)
     db.commit()
-    invalidate_checkin_pulse_cache(del_s, del_e)
     return {"message": "WFH request deleted"}
 
 
@@ -1104,6 +1127,8 @@ def _revalidate_pending_wfh_background(employee_id: int, db: Session):
                     
                     exceeds_msg = "by " + " and ".join(exceeds_msg_parts)
                     
+                    balances_text = get_wfh_balances_text(db, employee)
+                    release_connection(db)
                     for ts, ch in zip(tss, chs):
                         try_update_pm_wfh_request_message(
                             ts=ts,
@@ -1119,7 +1144,7 @@ def _revalidate_pending_wfh_background(employee_id: int, db: Session):
                             impacted_projects=t.get("impacted_projects", []),
                             wfh_id=p_req.id,
                             exceeds_limit=True,
-                            wfh_balances_text=get_wfh_balances_text(db, employee),
+                            wfh_balances_text=balances_text,
                             exceeds_limit_text=f"{exceeds_msg} (Approval requires a mandatory remark)."
                         )
     except Exception as e:

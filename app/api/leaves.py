@@ -1,4 +1,3 @@
-from app.services.checkin_pulse_service import invalidate_checkin_pulse_cache
 import json
 import os
 from datetime import timedelta, date as date_type, timezone, datetime, time as time_type
@@ -8,10 +7,12 @@ from typing import List, Optional
 from app.utils.business_time import now_ist, today_ist
 from fastapi import APIRouter, Depends, HTTPException, Query, Body, BackgroundTasks
 from fastapi import Request as HTTPRequest
-from sqlalchemy.orm import Session
-from sqlalchemy import or_, and_
+from sqlalchemy.orm import Session, load_only
+from sqlalchemy import or_, and_, case, func
 from pydantic import BaseModel
-from app.db.database import get_db
+from app.db.database import get_db, release_connection
+from app.services.view_cache import cached_get
+from app.utils.after_response import after_response
 from app.constants.leave_types import (
     RAZORPAY_LEAVE_TYPE_IDS, get_leave_type_label, normalize_leave_type,
     is_valid_floater_date, get_floater_dates_for_year,
@@ -86,7 +87,7 @@ def validate_half_day_timing(
 
 router = APIRouter(prefix="/api/leaves", tags=["Leaves"], dependencies=[Depends(get_current_user)])
 
-@router.get("/today-ids")
+@cached_get(router, "/today-ids")
 def get_leaves_today_ids(db: Session = Depends(get_db, scope="function")):
     """Ultra-lightweight endpoint returning only employee IDs on leave today."""
     today = today_ist()
@@ -98,7 +99,7 @@ def get_leaves_today_ids(db: Session = Depends(get_db, scope="function")):
     return [l[0] for l in leaves if l[0]]
 
 
-@router.get("/balances")
+@cached_get(router, "/balances")
 def get_employee_leave_balances(
     employee_id: Optional[int] = None,
     year: Optional[int] = None,
@@ -217,7 +218,7 @@ def get_employee_leave_balances(
 
     return balances
 
-@router.get("/team-summary")
+@cached_get(router, "/team-summary")
 def get_team_leaves_summary(pm_id: int, db: Session = Depends(get_db, scope="function")):
     """
     Returns only upcoming/active leaves for a specific PM's team members.
@@ -226,16 +227,17 @@ def get_team_leaves_summary(pm_id: int, db: Session = Depends(get_db, scope="fun
     from app.models.project import DailySheet
     from app.models.allocation import Allocation
     
-    # 1. Get all active projects for this PM
-    all_projects = db.query(DailySheet).filter(
+    # 1. Get all active projects for this PM (column-projected)
+    all_projects = db.query(DailySheet.id, DailySheet.assigned_employee_ids).filter(
         DailySheet.project_status.in_(["active", "in-progress", "in progress", "poc"])
     ).all()
     
     pm_project_ids = []
-    for p in all_projects:
-        assigned = p.assigned_employee_ids or []
-        if str(pm_id) in [str(x) for x in assigned]:
-            pm_project_ids.append(p.id)
+    pm_id_str = str(pm_id)
+    for pid, assigned_raw in all_projects:
+        assigned = assigned_raw or []
+        if pm_id_str in [str(x) for x in assigned]:
+            pm_project_ids.append(pid)
             
     if not pm_project_ids:
         return []
@@ -251,22 +253,30 @@ def get_team_leaves_summary(pm_id: int, db: Session = Depends(get_db, scope="fun
     if not emp_ids:
         return []
         
-    # 3. Query only leaves ending today or in the future that are not rejected
+    # 3. Query only leaves ending today or in the future that are not rejected (column-projected)
     today = date_type.today()
-    leaves = db.query(Leave).filter(
+    leaves = db.query(
+        Leave.id,
+        Leave.employee_id,
+        Leave.start_date,
+        Leave.end_date,
+        Leave.status,
+        Leave.leave_type,
+        Leave.is_emergency,
+    ).filter(
         Leave.employee_id.in_(emp_ids),
         Leave.end_date >= today,
         Leave.status != "rejected"
     ).all()
     
     return [{
-        "id": l.id,
-        "employee_id": l.employee_id,
-        "start_date": l.start_date,
-        "end_date": l.end_date,
-        "status": l.status,
-        "leave_type": l.leave_type,
-        "is_emergency": getattr(l, "is_emergency", False)
+        "id": l[0],
+        "employee_id": l[1],
+        "start_date": l[2],
+        "end_date": l[3],
+        "status": l[4],
+        "leave_type": l[5],
+        "is_emergency": bool(l[6]) if l[6] is not None else False,
     } for l in leaves]
 
 
@@ -519,9 +529,21 @@ def _get_admin_notification_targets(db: Session) -> list[dict]:
 
     admin_users = (
         db.query(User)
+        .options(load_only(User.id, User.name, User.email, User.employee_id))
         .filter(User.role == "admin", User.is_active == True)
         .all()
     )
+    admin_emp_ids = [u.employee_id for u in admin_users if u.employee_id]
+    admin_emp_map = {
+        e.id: e
+        for e in (
+            db.query(Employee)
+            .options(load_only(Employee.id, Employee.name, Employee.email, Employee.slack_user_id))
+            .filter(Employee.id.in_(admin_emp_ids))
+            .all()
+        )
+    } if admin_emp_ids else {}
+
     targets = []
     for admin_user in admin_users:
         # Prefer linked employee record for Slack lookup; fall back to user email
@@ -529,7 +551,7 @@ def _get_admin_notification_targets(db: Session) -> list[dict]:
         admin_name = admin_user.name or admin_user.email
 
         if admin_user.employee_id:
-            admin_employee = db.query(Employee).filter(Employee.id == admin_user.employee_id).first()
+            admin_employee = admin_emp_map.get(admin_user.employee_id)
             if admin_employee:
                 slack_user_id = try_get_or_cache_employee_slack_user_id(db, admin_employee)
                 admin_name = admin_employee.name or admin_name
@@ -589,7 +611,7 @@ def _approver_names(db: Session, leaves) -> dict:
     return {row[0]: row[1] for row in rows}
 
 
-@router.get("", response_model=List[LeaveSchema])
+@cached_get(router, "", response_model=List[LeaveSchema])
 def get_all_leaves(
     employee_id: Optional[int] = None,
     start_date: Optional[date_type] = None,
@@ -633,7 +655,7 @@ def get_all_leaves(
         for leave in leaves
     ]
 
-@router.get("/calendar", response_model=dict)
+@cached_get(router, "/calendar", response_model=dict)
 def get_calendar(
     month: str = Query(..., description="YYYY-MM"),
     db: Session = Depends(get_db, scope="function"),
@@ -654,24 +676,68 @@ def get_calendar(
     except Exception:
         raise HTTPException(status_code=400, detail="month must be YYYY-MM format")
 
-    leaves = db.query(Leave).filter(
+    is_admin = project_scope.has_full_access(current_user)
+    manageable_ids = project_scope.get_manageable_employee_ids(db, current_user) if not is_admin else None
+
+    allowed_emp_ids = None
+    if not is_admin:
+        allowed_emp_ids = set(manageable_ids) if manageable_ids else set()
+        if current_user.employee_id:
+            allowed_emp_ids.add(current_user.employee_id)
+        if not allowed_emp_ids:
+            return {"leaves": [], "wfh": []}
+
+    leave_q = db.query(Leave).options(
+        load_only(
+            Leave.id,
+            Leave.leave_type,
+            Leave.employee_id,
+            Leave.start_date,
+            Leave.end_date,
+            Leave.status,
+            Leave.reason,
+            Leave.flagged,
+            Leave.is_half_day,
+            Leave.half_day_slot,
+        )
+    ).filter(
         Leave.start_date < month_end,
         Leave.end_date >= month_start,
-    ).all()
-
-    wfh_requests = db.query(WFHRequest).filter(
+    )
+    wfh_q = db.query(WFHRequest).options(
+        load_only(
+            WFHRequest.id,
+            WFHRequest.employee_id,
+            WFHRequest.wfh_date,
+            WFHRequest.end_date,
+            WFHRequest.status,
+            WFHRequest.reason,
+        )
+    ).filter(
         or_(
             WFHRequest.end_date >= month_start,
             and_(WFHRequest.end_date.is_(None), WFHRequest.wfh_date >= month_start),
         ),
         WFHRequest.wfh_date < month_end,
-    ).all()
+    )
+    if allowed_emp_ids is not None:
+        leave_q = leave_q.filter(Leave.employee_id.in_(allowed_emp_ids))
+        wfh_q = wfh_q.filter(WFHRequest.employee_id.in_(allowed_emp_ids))
+
+    leaves = leave_q.all()
+    wfh_requests = wfh_q.all()
 
     emp_ids = list({l.employee_id for l in leaves} | {w.employee_id for w in wfh_requests})
-    employees = {e.id: e for e in db.query(Employee).filter(Employee.id.in_(emp_ids)).all()}
-
-    is_admin = project_scope.has_full_access(current_user)
-    manageable_ids = project_scope.get_manageable_employee_ids(db, current_user) if not is_admin else None
+    employees = (
+        {
+            e.id: e
+            for e in db.query(Employee)
+            .options(load_only(Employee.id, Employee.name, Employee.email))
+            .filter(Employee.id.in_(emp_ids))
+            .all()
+        }
+        if emp_ids else {}
+    )
 
     def can_view_sensitive_details(target_employee_id: int) -> bool:
         if is_admin:
@@ -783,7 +849,7 @@ def _leave_to_schema_with_name(leave: Leave, approver_names: dict, employee_name
 
 # ── NEW static routes – MUST come before /{leave_id} ───────────────────────
 
-@router.get("/page")
+@cached_get(router, "/page")
 def get_leaves_page(
     page: int = Query(1, ge=1),
     page_size: int = Query(10, ge=1, le=100),
@@ -855,9 +921,18 @@ def get_leaves_page(
     else:
         query = query.order_by(Leave.id.desc())
 
-    total = query.count()
-    start = (page - 1) * page_size
-    page_items = query.offset(start).limit(page_size).all()
+    if page == 1:
+        peek = query.limit(page_size + 1).all()
+        if len(peek) <= page_size:
+            page_items = peek
+            total = len(page_items)
+        else:
+            page_items = peek[:page_size]
+            total = query.with_entities(func.count(Leave.id)).order_by(None).scalar() or 0
+    else:
+        total = query.with_entities(func.count(Leave.id)).order_by(None).scalar() or 0
+        start = (page - 1) * page_size
+        page_items = query.offset(start).limit(page_size).all()
 
     approver_names = _approver_names(db, page_items)
     items = [_leave_to_schema_with_name(lv, approver_names) for lv in page_items]
@@ -871,7 +946,7 @@ def get_leaves_page(
     }
 
 
-@router.get("/kpi")
+@cached_get(router, "/kpi")
 def get_leaves_kpi(
     db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),
@@ -905,42 +980,29 @@ def get_leaves_kpi(
         leave_q = leave_q.filter(Leave.employee_id.in_(manageable))
         wfh_q = wfh_q.filter(WFHRequest.employee_id.in_(manageable))
 
-    leaves_pending = (
-        leave_q.filter(or_(Leave.status == "pending", Leave.status.is_(None))).count()
-    )
-    leaves_today = leave_q.filter(
-        Leave.start_date <= today,
-        Leave.end_date >= today,
-        Leave.status != "rejected",
-    ).count()
-    leaves_approved_this_month = leave_q.filter(
-        Leave.status == "approved",
-        Leave.start_date >= month_start,
-        Leave.start_date < month_end,
-    ).count()
+    leave_agg = leave_q.with_entities(
+        func.count(case((or_(Leave.status == "pending", Leave.status.is_(None)), 1))).label("pending"),
+        func.count(case((and_(Leave.start_date <= today, Leave.end_date >= today, Leave.status != "rejected"), 1))).label("today"),
+        func.count(case((and_(Leave.status == "approved", Leave.start_date >= month_start, Leave.start_date < month_end), 1))).label("month"),
+    ).one()
 
-    wfh_pending = wfh_q.filter(WFHRequest.status == "pending").count()
-    wfh_today = wfh_q.filter(
-        WFHRequest.wfh_date == today,
-        WFHRequest.status != "rejected",
-    ).count()
-    wfh_approved_this_month = wfh_q.filter(
-        WFHRequest.status == "approved",
-        WFHRequest.wfh_date >= month_start,
-        WFHRequest.wfh_date < month_end,
-    ).count()
+    wfh_agg = wfh_q.with_entities(
+        func.count(case((WFHRequest.status == "pending", 1))).label("pending"),
+        func.count(case((and_(WFHRequest.wfh_date == today, WFHRequest.status != "rejected"), 1))).label("today"),
+        func.count(case((and_(WFHRequest.status == "approved", WFHRequest.wfh_date >= month_start, WFHRequest.wfh_date < month_end), 1))).label("month"),
+    ).one()
 
     return {
-        "leaves_pending": leaves_pending,
-        "leaves_today": leaves_today,
-        "leaves_approved_this_month": leaves_approved_this_month,
-        "wfh_pending": wfh_pending,
-        "wfh_today": wfh_today,
-        "wfh_approved_this_month": wfh_approved_this_month,
+        "leaves_pending": leave_agg.pending or 0,
+        "leaves_today": leave_agg.today or 0,
+        "leaves_approved_this_month": leave_agg.month or 0,
+        "wfh_pending": wfh_agg.pending or 0,
+        "wfh_today": wfh_agg.today or 0,
+        "wfh_approved_this_month": wfh_agg.month or 0,
     }
 
 
-@router.get("/holidays")
+@cached_get(router, "/holidays")
 def get_holidays_and_policy(
     year: Optional[int] = Query(default=None, description="Calendar year (defaults to current IST year)"),
 ):
@@ -1108,6 +1170,17 @@ def _bg_notify_leave_applied(leave_id: int, exceeds_by: float):
         notified_user_ids = set()
         ts_list = []
         ch_list = []
+        balances_text = get_leave_balances_text(db, employee)
+        pm_emp_ids = [
+            getattr(t["pm_employee"], "id", None)
+            for t in notification_targets
+            if getattr(t["pm_employee"], "id", None)
+        ]
+        pm_user_map = {
+            u.employee_id: u.id
+            for u in db.query(User).filter(User.employee_id.in_(pm_emp_ids)).all()
+        } if pm_emp_ids else {}
+
         for target in notification_targets:
             ts, ch = try_send_pm_leave_request_message(
                 pm_slack_user_id=target["pm_slack_user_id"],
@@ -1123,7 +1196,7 @@ def _bg_notify_leave_applied(leave_id: int, exceeds_by: float):
                 impacted_projects=target["impacted_projects"],
                 leave_id=leave.id,
                 exceeds_limit=leave.flagged or False,
-                leave_balances_text=get_leave_balances_text(db, employee),
+                leave_balances_text=balances_text,
                 exceeds_limit_text=f"by {exceeds_by} days (Approval requires a mandatory remark)." if exceeds_by > 0 else None,
             )
             if ts and ch:
@@ -1132,11 +1205,11 @@ def _bg_notify_leave_applied(leave_id: int, exceeds_by: float):
                 
             pm_emp_id = getattr(target["pm_employee"], "id", None)
             if pm_emp_id:
-                pm_user = db.query(User).filter(User.employee_id == pm_emp_id).first()
-                if pm_user and pm_user.id not in notified_user_ids:
-                    notified_user_ids.add(pm_user.id)
+                pm_user_id = pm_user_map.get(pm_emp_id)
+                if pm_user_id and pm_user_id not in notified_user_ids:
+                    notified_user_ids.add(pm_user_id)
                     _push_notification(
-                        db, pm_user.id,
+                        db, pm_user_id,
                         f"New leave request from {employee.name}",
                         f"{employee.name} has requested {get_leave_type_label(leave.leave_type)} leave from {leave.start_date} to {leave.end_date}.",
                         "leave_applied",
@@ -1275,7 +1348,6 @@ def create_leave(
     db.add(leave)
     db.commit()
     db.refresh(leave)
-    invalidate_checkin_pulse_cache(leave.start_date, leave.end_date)
     leave._exceeds_by = exceeds_by
 
     # Recorded after the refresh because leave.id only exists once the insert lands.
@@ -1355,6 +1427,7 @@ def apply_leave_to_razorpay(
     if not employee:
         raise HTTPException(status_code=404, detail="Employee not found")
 
+    release_connection(db)
     sync_leave_to_razorpay(employee, leave)
     leave.razorpay_applied = True
 
@@ -1482,6 +1555,7 @@ def update_leave(
         employee = db.query(Employee).filter(Employee.id == leave.employee_id).first()
         if not employee:
             raise HTTPException(status_code=404, detail="Employee not found")
+        release_connection(db)
         unsync_leave_from_razorpay(employee, leave)  # uses the current (pre-edit) dates
         leave.razorpay_applied = False
 
@@ -1540,7 +1614,6 @@ def update_leave(
 
     db.commit()
     db.refresh(leave)
-    invalidate_checkin_pulse_cache(leave.start_date, leave.end_date)
     return _leave_to_schema(leave)
 
 
@@ -1552,6 +1625,7 @@ def approve_leave(
     http_request: HTTPRequest,
     approved_by: int = Query(default=0, deprecated=True),
     body: ApproveBody = Body(default=ApproveBody()),
+    background_tasks: BackgroundTasks = None,
     db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "pm")),
 ):
@@ -1585,22 +1659,27 @@ def approve_leave(
     previous_status = leave.status
     previous_remark = leave.approval_remark
 
-    # Approve the leave first — always succeeds regardless of Razorpay
-    leave.status = "approved"
-    leave.approved_by = current_user.id
-    if body.remark:
-        leave.approval_remark = body.remark.strip()
-
-    # Attempt Razorpay sync; if it fails, leave razorpay_applied=False for later retry
+    # Attempt Razorpay sync; if it fails, leave razorpay_applied=False for later retry.
+    # One HTTP call per day of leave, up to 20s each, so no DB connection is held meanwhile.
+    # It therefore runs before the first change; its failure never blocks the approval.
     sync_warning = None
+    razorpay_synced = False
     if not leave.razorpay_applied and not getattr(leave, "is_half_day", False):
+        release_connection(db)
         try:
             sync_leave_to_razorpay(employee, leave)
-            leave.razorpay_applied = True
+            razorpay_synced = True
         except HTTPException as exc:
             sync_warning = exc.detail
         except Exception as exc:
             sync_warning = str(exc)
+
+    leave.status = "approved"
+    leave.approved_by = current_user.id
+    if razorpay_synced:
+        leave.razorpay_applied = True
+    if body.remark:
+        leave.approval_remark = body.remark.strip()
 
     leave_label = get_leave_type_label(leave.leave_type)
     audit_service.record(
@@ -1641,7 +1720,9 @@ def approve_leave(
         )
         db.commit()
 
-    try_send_leave_status_message(
+    after_response(
+        background_tasks,
+        try_send_leave_status_message,
         employee_email=employee.email,
         employee_name=employee.name,
         start_date=leave.start_date.isoformat(),
@@ -1668,7 +1749,6 @@ def approve_leave(
         result["sync_warning"] = sync_warning
         
     trigger_leave_revalidation(employee.id)
-    invalidate_checkin_pulse_cache(leave.start_date, leave.end_date)
     return result
 
 
@@ -1677,6 +1757,7 @@ def reject_leave(
     leave_id: int,
     http_request: HTTPRequest,
     approved_by: int = Query(default=0, deprecated=True),
+    background_tasks: BackgroundTasks = None,
     db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "pm")),
 ):
@@ -1696,6 +1777,7 @@ def reject_leave(
     # If a previously-approved leave was already pushed to Razorpay, reverse it there
     # before rejecting so the two systems stay in sync. A Razorpay failure aborts the reject.
     if leave.razorpay_applied:
+        release_connection(db)
         unsync_leave_from_razorpay(employee, leave)
         leave.razorpay_applied = False
 
@@ -1741,7 +1823,9 @@ def reject_leave(
         )
         db.commit()
 
-    try_send_leave_status_message(
+    after_response(
+        background_tasks,
+        try_send_leave_status_message,
         employee_email=employee.email,
         employee_name=employee.name,
         start_date=leave.start_date.isoformat(),
@@ -1750,7 +1834,6 @@ def reject_leave(
         approved=False,
     )
 
-    invalidate_checkin_pulse_cache(leave.start_date, leave.end_date)
     return {"message": "Leave rejected", "leave_id": leave_id, "status": "rejected"}
 
 
@@ -1838,7 +1921,6 @@ def undo_reject_leave(
         )
         db.commit()
 
-    invalidate_checkin_pulse_cache(leave.start_date, leave.end_date)
     return {"message": "Leave reopened", "leave_id": leave_id, "status": "pending"}
 
 
@@ -1868,6 +1950,7 @@ def undo_approve_leave(
         employee = db.query(Employee).filter(Employee.id == leave.employee_id).first()
         if not employee:
             raise HTTPException(status_code=404, detail="Employee not found")
+        release_connection(db)
         unsync_leave_from_razorpay(employee, leave)
         leave.razorpay_applied = False
 
@@ -1913,7 +1996,6 @@ def undo_approve_leave(
         )
         db.commit()
 
-    invalidate_checkin_pulse_cache(leave.start_date, leave.end_date)
     return {"message": "Leave approval revoked, reverted to pending", "leave_id": leave_id, "status": "pending"}
 
 
@@ -1921,6 +2003,7 @@ def undo_approve_leave(
 def delete_leave(
     leave_id: int,
     http_request: HTTPRequest,
+    background_tasks: BackgroundTasks = None,
     db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user)
 ):
@@ -1940,6 +2023,7 @@ def delete_leave(
         employee = db.query(Employee).filter(Employee.id == leave.employee_id).first()
         if not employee:
             raise HTTPException(status_code=404, detail="Employee not found")
+        release_connection(db)
         unsync_leave_from_razorpay(employee, leave)
 
     # Everything worth keeping is copied out before the delete — once the row is gone
@@ -1975,12 +2059,10 @@ def delete_leave(
         tss = leave.slack_pm_message_ts.split(",")
         chs = leave.slack_pm_channel_id.split(",")
         for ts, ch in zip(tss, chs):
-            try_overwrite_deleted_message(ch, ts)
+            after_response(background_tasks, try_overwrite_deleted_message, ch, ts)
 
-    del_start, del_end = leave.start_date, leave.end_date
     db.delete(leave)
     db.commit()
-    invalidate_checkin_pulse_cache(del_start, del_end)
     return {"message": "Leave deleted successfully"}
 
 
@@ -2079,6 +2161,9 @@ def _revalidate_pending_leaves_background(employee_id: int, db: Session):
                         
                     target_map = {t.get("pm_slack_user_id"): t for t in targets}
                     
+                    balances_text = get_leave_balances_text(db, employee)
+                    release_connection(db)
+
                     # We might have sent to multiple PMs and stored multiple TSs
                     for ts, ch in zip(tss, chs):
                         # We need to guess which target this channel belongs to.
@@ -2101,7 +2186,7 @@ def _revalidate_pending_leaves_background(employee_id: int, db: Session):
                             impacted_projects=t.get("impacted_projects", []),
                             leave_id=p_leave.id,
                             exceeds_limit=True,
-                            leave_balances_text=get_leave_balances_text(db, employee),
+                            leave_balances_text=balances_text,
                             exceeds_limit_text=f"by {exceeds_by} days (Approval requires a mandatory remark)."
                         )
                         
