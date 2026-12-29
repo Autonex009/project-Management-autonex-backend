@@ -16,6 +16,7 @@ from app.db.database import get_db
 from app.models.user import User
 from app.models.employee import Employee
 from app.models.allocation import Allocation
+from app.models.daily_checkin import DailyCheckIn
 from app.models.signup_request import SignupRequest
 from app.models.project import DailySheet
 from app.models.onboarding import (
@@ -109,6 +110,37 @@ def _actively_allocated_employee_ids(db: Session) -> set:
         .all()
     )
     return {row[0] for row in allocations}
+
+
+def _employee_ids_with_project_history(db: Session, employee_ids: set) -> set:
+    """Which of these employees have already worked on a real project, now or before.
+
+    Removing someone from a project deletes the allocation row, so their check-ins
+    are read as well. Training projects do not count: a person who has only finished
+    training is still new and waiting for a first project."""
+    if not employee_ids:
+        return set()
+    allocated = db.query(Allocation.employee_id, Allocation.sub_project_id).filter(
+        Allocation.employee_id.in_(employee_ids)
+    ).all()
+    checked_in = db.query(DailyCheckIn.employee_id, DailyCheckIn.project_ids).filter(
+        DailyCheckIn.employee_id.in_(employee_ids)
+    ).all()
+    seen = {(emp_id, project_id) for emp_id, project_id in allocated if project_id}
+    seen |= {(emp_id, int(p)) for emp_id, ids in checked_in for p in (ids or []) if str(p).isdigit()}
+    if not seen:
+        return set()
+    training_ids = {
+        row[0]
+        for row in db.query(DailySheet.id).filter(
+            DailySheet.id.in_({project_id for _, project_id in seen}),
+            or_(
+                func.lower(DailySheet.project_type) == "training",
+                func.lower(DailySheet.name).contains("week 1 training"),
+            ),
+        )
+    }
+    return {emp_id for emp_id, project_id in seen if project_id not in training_ids}
 
 
 def is_module_locked(user_id: int, module_id: int, db: Session) -> bool:
@@ -1170,16 +1202,23 @@ def get_onboarding_reports(
 
 @router.get("/newly-onboarded")
 def get_newly_onboarded(
+    include_idle: bool = False,
     db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(require_role("admin", "pm", "hr"))
 ):
-    """Annotation employees not yet allocated to any project, with their onboarding
+    """Annotation employees who have never worked on a project, with their onboarding
     progress and MCQ stats. Lets all PMs/Admins triage new annotators by assessment
     performance before deciding which project to assign them to.
+
+    ``include_idle`` adds people whose earlier projects have ended. The HR onboarding
+    pipeline uses it, because it can put them through training again.
     """
     candidates = get_onboarding_candidates(db)
     allocated_ids = _actively_allocated_employee_ids(db)
     pool = [c for c in candidates if c.employee_id not in allocated_ids]
+    if not include_idle:
+        experienced_ids = _employee_ids_with_project_history(db, {c.employee_id for c in pool})
+        pool = [c for c in pool if c.employee_id not in experienced_ids]
     reports = fetch_onboarding_reports_data(db, candidates=pool)
 
     # Enrich with each candidate's project allocations (history/context). Pool members

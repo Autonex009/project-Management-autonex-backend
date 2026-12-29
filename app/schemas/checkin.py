@@ -109,6 +109,17 @@ class TodayCheckInStatus(BaseModel):
         from_attributes = True
 
 
+class MyCheckInDay(BaseModel):
+    date: date
+    work_mode: str  # "WFO" | "WFH"
+
+
+class MyMonthCheckIns(BaseModel):
+    """The signed-in person's own check-in days in one month."""
+    month_year: str  # "YYYY-MM"
+    days: List[MyCheckInDay] = []
+
+
 class TeamCheckInRow(BaseModel):
     """One employee's today-status on a PM/lead's roster view."""
     employee_id: int

@@ -109,6 +109,7 @@ Total `GET` endpoints discovered: **159**
 | `GET` | `/api/checkins/pulse/timing` | `get_current_user` |  |
 | `GET` | `/api/checkins/pulse/attention` | `get_current_user` |  |
 | `GET` | `/api/checkins/today` | `get_current_user` |  |
+| `GET` | `/api/checkins/my-month` | `get_current_user` | The caller's own check-in dates for one month (`month_year=YYYY-MM`) |
 | `GET` | `/api/checkins/team-today` | `get_current_user` |  |
 | `GET` | `/api/checkins/admin/paginated` | `get_current_user` |  |
 | `GET` | `/api/checkins/team/matrix` | `get_current_user` |  |
@@ -225,7 +226,7 @@ Total `GET` endpoints discovered: **159**
 | `GET` | `/api/onboarding/analytics/dashboard` | `get_current_user` | Retrieve high-level onboarding KPIs and recent registrations. |
 | `GET` | `/api/onboarding/analytics/full` | `get_current_user` | Retrieve full analytics data distributions and weekly metrics. |
 | `GET` | `/api/onboarding/reports` | `get_current_user` | Retrieve full detailed reports on candidate onboarding progress. |
-| `GET` | `/api/onboarding/newly-onboarded` | `get_current_user` | Annotation employees not yet allocated to any project, with their onboarding |
+| `GET` | `/api/onboarding/newly-onboarded` | `get_current_user` | Annotation employees who have never worked on a project, with their onboarding progress. `include_idle=true` adds people whose projects have ended. |
 | `GET` | `/api/onboarding/reports/export` | `get_current_user` | Export onboarding progress report as a CSV file download. |
 | `GET` | `/api/onboarding/mentors/{mentor_id}/mentees` | `get_current_user` | Retrieve all candidate employees assigned to a PM (mentor) as mentees or allocated to their annotation projects. |
 
