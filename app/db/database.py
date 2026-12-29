@@ -123,6 +123,27 @@ SessionLocal = sessionmaker(
 
 Base = declarative_base()
 
+# Registers the session events that invalidate caches after each commit. Imported here so
+# every process that can write (API, worker, scripts) gets them.
+from app.services import cache_sync  # noqa: E402,F401
+
+def release_connection(db) -> None:
+    """Hand the pooled connection back before a slow external call (Slack, Razorpay, email,
+    storage). Loaded objects stay usable and the session reconnects on its next query.
+
+    Does nothing while there are unsaved changes, so it can never commit half a request.
+    Call it before the endpoint's first write.
+    """
+    if db.new or db.dirty or db.deleted or db.info.get(cache_sync._DIRTY):
+        return
+    expire = db.expire_on_commit
+    db.expire_on_commit = False
+    try:
+        db.commit()
+    finally:
+        db.expire_on_commit = expire
+
+
 def get_db():
     """One session per request. Always inject it as ``Depends(get_db, scope="function")``.
 
