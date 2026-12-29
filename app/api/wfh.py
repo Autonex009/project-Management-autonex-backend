@@ -246,7 +246,7 @@ def _apply_wfh_privacy_filter(requests, current_user: User, db: Session, exclude
         return filtered
     return requests
 
-@cached_get(router, "/page")
+@cached_get(router, "/page", shared=True)
 def get_wfh_page(
     page: int = Query(1, ge=1),
     page_size: int = Query(10, ge=1, le=100),
@@ -333,7 +333,7 @@ def get_wfh_page(
     }
 # ── Endpoints ─────────────────────────────────────────────────────────────────
 
-@cached_get(router, "", response_model=List[WFHResponse])
+@cached_get(router, "", shared=True, response_model=List[WFHResponse])
 def get_wfh_requests(
     employee_id: Optional[int] = Query(None),
     month: Optional[str] = Query(None, description="YYYY-MM"),
@@ -356,7 +356,7 @@ def get_wfh_requests(
                 emp = db.query(Employee).filter(Employee.id == employee_id).first()
                 if not emp or emp.email != current_user.email:
                     raise HTTPException(status_code=403, detail="Access denied")
-    q = db.query(WFHRequest)
+    q = db.query(*WFHRequest.__table__.columns)  # plain rows, as in get_all_leaves
     if employee_id:
         q = q.filter(WFHRequest.employee_id == employee_id)
     if month:

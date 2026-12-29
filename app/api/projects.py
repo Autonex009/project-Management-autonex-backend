@@ -1,5 +1,6 @@
 from collections import defaultdict
 from datetime import date, timedelta
+from functools import lru_cache
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, Query, BackgroundTasks
 from app.services.auth_service import get_current_user, require_role
 from app.services.view_cache import cached_get
@@ -381,9 +382,8 @@ def enrich_project_response(db: Session, project: Project) -> dict:
 
 def enrich_projects_bulk(db: Session, projects: list[Project]) -> list[dict]:
     """Batch-enrich many projects in a fixed number of queries (not per project)."""
-    from datetime import date, timedelta
+    from datetime import date
     import math
-    from app.models.leave import Leave
 
     if not projects:
         return []
@@ -420,31 +420,8 @@ def enrich_projects_bulk(db: Session, projects: list[Project]) -> list[dict]:
             emp_designations[e.id] = str(e.designation or "").lower().strip()
             emp_names[e.id] = (e.name or "").strip()
 
-    end_dates = [p.end_date for p in projects if p.end_date]
-    start_dates = [p.start_date for p in projects if p.start_date]
-    all_leaves = []
-    if emp_ids and end_dates and start_dates:
-        all_leaves = (
-            db.query(Leave)
-            .filter(
-                Leave.employee_id.in_(emp_ids),
-                Leave.start_date <= max(end_dates),
-                Leave.end_date >= min(start_dates),
-                Leave.status == "approved",
-            )
-            .all()
-        )
-
-    def get_working_days(start_dt, end_dt):
-        if start_dt > end_dt:
-            return 0
-        days = 0
-        curr = start_dt
-        while curr <= end_dt:
-            if curr.weekday() < 5:
-                days += 1
-            curr += timedelta(days=1)
-        return days
+    has_dates = any(p.end_date for p in projects) and any(p.start_date for p in projects)
+    away = _people_away_today(db, emp_ids, projects, today) if has_dates else set()
 
     temp_data = _get_temp_rosters_for_projects(db, pids, allocs_by_project)
     
@@ -486,17 +463,9 @@ def enrich_projects_bulk(db: Session, projects: list[Project]) -> list[dict]:
                 continue
         pm_count = len(pm_ids)
 
-        leave_emp_ids = {
-            l.employee_id
-            for l in all_leaves
-            if l.employee_id in allocated_employee_ids
-            and l.start_date <= today <= l.end_date
-        }
-        active_allocated_count = len(
-            set([e for e in allocated_employee_ids if e not in leave_emp_ids])
-        )
+        active_allocated_count = len(set(allocated_employee_ids) - away)
         req_manpower = (project.required_manpower if (project.required_manpower and project.required_manpower > 0) else _autonex_headcount(project)) or 0
-        working_days = get_working_days(today, project.end_date) if project.end_date else 0
+        working_days = _working_days(today, project.end_date) if project.end_date else 0
 
         if project.end_date and working_days <= 0:
             capacity = {
@@ -1087,7 +1056,7 @@ def get_projects_dropdown(
 
 
 # ✅ LIST PROJECTS
-@cached_get(router, "", response_model=list[dict])
+@cached_get(router, "", shared=("employee",), response_model=list[dict])
 def list_projects(db: Session = Depends(get_db, scope="function"), current_user: User = Depends(get_current_user)):
     auth_ids = None
     if current_user.role in ("pm", "team_lead") and not project_scope.has_full_access(current_user):
@@ -1102,47 +1071,58 @@ def list_projects(db: Session = Depends(get_db, scope="function"), current_user:
 
 
 # ✅ LIST PROJECTS (PAGINATED)
-def bulk_compute_capacity(db: Session, projects: list[Project]) -> dict[int, str]:
-    from datetime import date, timedelta
-    import math
-    from app.models.allocation import Allocation
+def _people_away_today(db: Session, employee_ids, projects: list[Project], today) -> set[int]:
+    """Which of these people are on approved leave today."""
     from app.models.leave import Leave
+
+    if not employee_ids:
+        return set()
+    ends = [p.end_date for p in projects if p.end_date] or [today]
+    starts = [p.start_date for p in projects if p.start_date] or [today]
+    return {
+        row[0]
+        for row in db.query(Leave.employee_id).filter(
+            Leave.employee_id.in_(employee_ids),
+            Leave.start_date <= min(today, max(ends)),
+            Leave.end_date >= max(today, min(starts)),
+            Leave.status == "approved",
+        )
+    }
+
+
+@lru_cache(maxsize=512)
+def _working_days(start, end) -> int:
+    """Weekdays from start to end, both included."""
+    days = (end - start).days + 1
+    if days <= 0:
+        return 0
+    weeks, rest = divmod(days, 7)
+    return weeks * 5 + sum((start.weekday() + i) % 7 < 5 for i in range(rest))
+
+
+def bulk_compute_capacity(db: Session, projects: list[Project]) -> dict[int, str]:
+    from datetime import date
 
     today = date.today()
     if not projects:
         return {}
     pids = [p.id for p in projects]
 
-    allocs = db.query(Allocation).filter(
-        Allocation.sub_project_id.in_(pids),
-        Allocation.is_active == True
-    ).all()
-
-    emp_ids = {a.employee_id for a in allocs if a.employee_id}
-    all_leaves = db.query(Leave).filter(
-        Leave.employee_id.in_(emp_ids),
-        Leave.start_date <= max([p.end_date for p in projects if p.end_date] or [today]),
-        Leave.end_date >= min([p.start_date for p in projects if p.start_date] or [today]),
-        Leave.status == "approved"
-    ).all() if emp_ids else []
+    allocated: dict[int, set[int]] = {}
+    for project_id, employee_id, starts, ends in db.query(
+        Allocation.sub_project_id, Allocation.employee_id,
+        Allocation.active_start_date, Allocation.active_end_date,
+    ).filter(Allocation.sub_project_id.in_(pids), Allocation.is_active == True):
+        if employee_id and not (ends and ends < today) and not (starts and starts > today):
+            allocated.setdefault(project_id, set()).add(employee_id)
+    away = _people_away_today(db, set().union(*allocated.values()), projects, today)
 
     res = {}
     for p in projects:
-        p_allocs = [a for a in allocs if a.sub_project_id == p.id]
-        p_emp_ids = [a.employee_id for a in p_allocs if a.employee_id and not (a.active_end_date and a.active_end_date < today) and not (a.active_start_date and a.active_start_date > today)]
-
-        p_leaves = [l for l in all_leaves if l.employee_id in p_emp_ids and l.start_date <= today <= l.end_date]
-        leave_eids = {l.employee_id for l in p_leaves}
-        active_count = len(set([e for e in p_emp_ids if e not in leave_eids]))
+        active_count = len(allocated.get(p.id, set()) - away)
         req_manpower = (p.required_manpower if (p.required_manpower and p.required_manpower > 0) else _autonex_headcount(p)) or 0
 
-        days = 0
-        if p.end_date:
-            curr = today
-            while curr <= p.end_date:
-                if curr.weekday() < 5:
-                    days += 1
-                curr += timedelta(days=1)
+        days = _working_days(today, p.end_date) if p.end_date else 0
 
         if p.end_date and days <= 0:
             cap = "overdue"
@@ -1418,7 +1398,7 @@ def export_projects_excel(
     return run_single_flight_export(flight_key, _produce)
 
 
-@cached_get(router, "/paginated", response_model=dict)
+@cached_get(router, "/paginated", shared=True, response_model=dict)
 def list_projects_paginated(
     is_dashboard: bool = Query(False),
     page: int = Query(1, ge=1),
@@ -1477,7 +1457,7 @@ def list_projects_paginated(
 
 
 # ✅ PROJECT KPI
-@cached_get(router, "/kpi", response_model=dict)
+@cached_get(router, "/kpi", shared=True, response_model=dict)
 def get_projects_kpi(
     db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user)

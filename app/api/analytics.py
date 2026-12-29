@@ -778,7 +778,7 @@ def project_analytics(
     }
 
 
-@cached_get(router, "/summary")
+@cached_get(router, "/summary", shared=True)
 def summary(
     fields: Optional[str] = Query(None, description="Comma-separated list of fields to return"),
     range: Optional[str] = None,
@@ -1110,7 +1110,7 @@ def autonex_project_kpis(
     return result
 
 
-@cached_get(router, "/autonex/kpis")
+@cached_get(router, "/autonex/kpis", shared=True)
 def autonex_global_kpis(
     range: Optional[str] = None,
     date_from: Optional[str] = None,
@@ -1147,7 +1147,7 @@ def autonex_global_kpis(
     )
 
 
-@cached_get(router, "/autonex/overview")
+@cached_get(router, "/autonex/overview", shared=True)
 def autonex_overview(
     db: Session = Depends(get_db, scope="function"),
     current_user: User = Depends(get_current_user),

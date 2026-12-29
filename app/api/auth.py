@@ -13,6 +13,7 @@ from typing import Optional, List, Literal
 from jose import ExpiredSignatureError, JWTError
 
 from app.db.database import get_db
+from app.services.view_cache import cached_get
 from app.models.user import User, RefreshToken
 from app.models.employee import Employee
 # Aliased: the Pydantic request schema below is also called SignupRequest.
@@ -629,7 +630,7 @@ def refresh_access_token(request: Request, db: Session = Depends(get_db, scope="
     return response
 
 
-@router.get("/me", response_model=UserResponse)
+@cached_get(router, "/me", response_model=UserResponse)
 def get_me(user: User = Depends(get_current_user), db: Session = Depends(get_db, scope="function")):
     """Return the currently authenticated user profile."""
     return build_user_response(user, db)
