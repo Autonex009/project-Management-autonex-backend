@@ -1,4 +1,4 @@
-from datetime import date, datetime
+from datetime import datetime
 import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
@@ -10,6 +10,7 @@ from app.models.daily_checkin import DailyCheckIn
 from app.models.leave import Leave
 from app.models.wfh import WFHRequest
 from app.services.checkin_pulse_service import (
+    IST,
     calculate_pulse_overview,
     calculate_pulse_timing,
     calculate_pulse_attention,
@@ -58,8 +59,8 @@ def db():
         checkin = DailyCheckIn(
             id=1,
             employee_id=emp.id,
-            checkin_date=date.today(),
-            checked_in_at=datetime.now(),
+            checkin_date=datetime.now(IST).date(),
+            checked_in_at=datetime.now(IST),
             work_mode="WFO",
             office_floor="floor_7",
         )
@@ -101,7 +102,7 @@ def test_pulse_attention_habitual_late(db):
 
 
 def test_pulse_caching_and_invalidation(db):
-    today = date.today()
+    today = datetime.now(IST).date()
     # Fetch overview and timing through cached pipeline
     cached_1 = get_pulse_data_cached(db, "overview", today, None)
     assert cached_1 is not None
@@ -127,7 +128,7 @@ def test_pulse_caching_and_invalidation(db):
 
 
 def test_pulse_overview_leave_breakdown_with_pending_checked_in(db):
-    today = date.today()
+    today = datetime.now(IST).date()
 
     # Create additional employees: one with approved leave + checked in, one with pending leave + checked in
     emp_approved = Employee(
@@ -175,7 +176,7 @@ def test_pulse_overview_leave_breakdown_with_pending_checked_in(db):
         id=101,
         employee_id=emp_approved.id,
         checkin_date=today,
-        checked_in_at=datetime.now(),
+        checked_in_at=datetime.now(IST),
         work_mode="WFO",
         office_floor="floor_7",
     )
@@ -183,7 +184,7 @@ def test_pulse_overview_leave_breakdown_with_pending_checked_in(db):
         id=102,
         employee_id=emp_pending.id,
         checkin_date=today,
-        checked_in_at=datetime.now(),
+        checked_in_at=datetime.now(IST),
         work_mode="WFH",
     )
     db.add_all([chk_app, chk_pend])
@@ -226,7 +227,7 @@ def test_decoupled_pulse_invalidation_preserves_attention(db):
         invalidate_checkin_pulse_cache,
     )
 
-    today = date.today()
+    today = datetime.now(IST).date()
     d_str = today.isoformat()
 
     # Populate all 3 tabs into cache
