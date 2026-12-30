@@ -83,6 +83,7 @@ class EmployeeBase(BaseModel):
     employee_type: str
     date_of_joining: Optional[date] = None
     converted_to_fulltime_at: Optional[datetime] = None
+    internship_end_date: Optional[date] = None
     
     # Designation for role-based filtering
     designation: Optional[str] = "Annotator"
@@ -174,6 +175,7 @@ class EmployeeUpdate(BaseModel):
     employee_type: Optional[str] = None
     date_of_joining: Optional[date] = None
     converted_to_fulltime_at: Optional[datetime] = None
+    internship_end_date: Optional[date] = None
     designation: Optional[str] = None
     work_model: Optional[str] = None
     

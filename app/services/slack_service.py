@@ -2830,3 +2830,42 @@ def try_send_assessment_reminder_dm(
         logger.warning("Assessment reminder Slack DM skipped for %s: %s", employee_slack_user_id, exc)
         return False
 
+
+
+def try_send_internship_reminder_dm(
+    *, slack_user_id: str | None, email: str, title: str, text: str, url: str
+) -> bool:
+    """DM one person about the internships that need a decision. Raises only on a rate limit."""
+    try:
+        user_id = slack_user_id or lookup_user_id_by_email(email)
+        if not user_id:
+            return False
+        response = _slack_request(
+            "/chat.postMessage",
+            {
+                "channel": open_direct_message_channel(user_id),
+                "text": f"{title}. {text}",
+                "blocks": [
+                    {"type": "section", "text": {"type": "mrkdwn", "text": f"*{title}*\n{text}"}},
+                    {
+                        "type": "actions",
+                        "elements": [
+                            {
+                                "type": "button",
+                                "text": {"type": "plain_text", "text": "Open portal"},
+                                "style": "primary",
+                                "url": url,
+                            }
+                        ],
+                    },
+                ],
+            },
+        )
+        if not response.get("ok"):
+            raise RuntimeError(response.get("error") or "unknown_error")
+        return True
+    except SlackRateLimitError:
+        raise
+    except Exception as exc:
+        logger.warning("Slack internship reminder skipped for %s: %s", email, exc)
+        return False

@@ -341,12 +341,13 @@ def plan_leave(
     Smart leave planner: suggests optimal dates considering holidays, weekends,
     and leave balance.
     """
-    today = date.today()
-    year = today.year
-    target_month = preferred_month or (today.month + 1 if today.month < 12 else 12)
+    today = today_ist()
+    target_month = preferred_month or (today.month % 12 + 1)
+    # A month that is already over this year means next year's.
+    year = today.year + (1 if target_month < today.month else 0)
 
     # Get balance first
-    balance = get_leave_balance(employee_id, db)
+    balance = get_leave_balance(employee_id, db, year=year)
     if "error" in balance:
         return balance
 
@@ -411,6 +412,7 @@ def plan_leave(
     return {
         "days_requested": days_wanted,
         "target_month": target_month,
+        "target_year": year,
         "paid_leaves_remaining": paid_remaining,
         "sufficient_balance": paid_remaining >= days_wanted,
         "suggestions": suggestions[:3],  # Top 3

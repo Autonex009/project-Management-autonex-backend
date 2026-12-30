@@ -11,7 +11,7 @@ from arq.connections import RedisSettings
 import anyio.to_thread
 
 from app.db.database import Base, engine
-from app.models import project, allocation, leave, employee, parent_project, user, sub_project, guideline, side_project, skill, notification, wfh, signup_request, referral, payroll, performance_review, perf_eval, onboarding, company_settings, wifi_network, chat, encord_analytics, encord_activity, vendor, audit_log, employee_badge, onboarding_pipeline, employee_document, weekly_compensation, cluster, assignment, assessment
+from app.models import project, allocation, leave, employee, parent_project, user, sub_project, guideline, side_project, skill, notification, wfh, signup_request, referral, payroll, performance_review, perf_eval, onboarding, company_settings, wifi_network, chat, encord_analytics, encord_activity, vendor, audit_log, employee_badge, onboarding_pipeline, employee_document, weekly_compensation, cluster, assignment, assessment, internship
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
@@ -22,6 +22,7 @@ from app.api.projects import router as project_router
 from app.api.allocations import router as allocation_router
 from app.api.leaves import router as leave_router
 from app.api.employees import router as employee_router
+from app.api.internships import router as internships_router
 from app.api.skills import router as skills_router
 from app.api.vendors import router as vendors_router
 from app.api.auth import router as auth_router
@@ -75,7 +76,13 @@ async def lifespan(app: FastAPI):
     # schema is managed solely by migrations.
     if os.getenv("SKIP_DB_BOOTSTRAP", "false").lower() != "true":
         try:
-            Base.metadata.create_all(bind=engine)
+            # Tables marked migration_only are created by Alembic alone. Creating them here
+            # would let a local server change whatever database its .env points to, and the
+            # migration would then fail because they already exist.
+            Base.metadata.create_all(
+                bind=engine,
+                tables=[t for t in Base.metadata.sorted_tables if not t.info.get("migration_only")],
+            )
         except Exception as e:
             logger.error("Schema create_all failed at startup: %s", e)
         try:
@@ -252,6 +259,7 @@ app.include_router(checkins_router)
 app.include_router(leave_router)
 app.include_router(analytics_me_router)
 app.include_router(skills_router)
+app.include_router(internships_router)
 app.include_router(wfh_router)
 app.include_router(perf_evals_router)
 app.include_router(analytics_router)
