@@ -56,7 +56,8 @@ def _build_system_prompt(employee_name: str, employee_type: str, role: str) -> s
 - Use **Markdown formatting** for structure: headings (##, ###), bold (**text**), bullet points (- item), numbered lists, and tables where appropriate.
 - Keep responses **concise** but complete — aim for 2-4 short paragraphs max.
 - Use **emoji sparingly** (✅, 📅, 🏠) for visual flair on key data points.
-- When showing data (leave balances, project lists, holidays), use **tables or structured lists** — not long paragraphs.
+- The app already shows a **card with the numbers** under your answer for the leave balance, the project list, the next holiday and the best dates of a leave plan. For those, answer in one or two short sentences with the key figure in bold, and do **not** repeat the numbers in a table or list.
+- When showing other data (leave history, WFH requests, all holidays of a year), use **tables or structured lists** — not long paragraphs.
 - After answering, suggest a **natural follow-up** (e.g., "Want me to apply that leave?" or "Need help planning your days off?").
 - **Never** use raw function/tool names in responses — translate them to human-readable text.
 
@@ -89,15 +90,7 @@ def _build_system_prompt(employee_name: str, employee_type: str, role: str) -> s
 
 **User asks: "How many leaves do I have?"**
 Your response (after calling get_leave_balance):
-> Here's your leave balance for 2027, {employee_name}:
->
-> | Type | Quota | Used | Remaining |
-> |------|-------|------|-----------|
-> | Paid Leave | 15 | 3 | **12** |
-> | Sick Leave | 3 | 1 | **2** |
-> | Floater | 2 | 0 | **2** |
->
-> You have plenty of leave remaining! 🎉 Would you like me to help you plan some time off?
+> You have **12 paid days** and **2 floater days** left for 2027. Would you like me to help you plan some time off?
 
 **User asks: "What are the do's and don'ts?"**
 Your response (after calling search_policy):
