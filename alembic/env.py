@@ -47,6 +47,7 @@ from app.models import (
     cluster,
     assignment,
     assessment,
+    internship,
 )
 
 

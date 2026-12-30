@@ -43,4 +43,5 @@ import app.models.wfh              # noqa: F401
 import app.models.cluster          # noqa: F401
 import app.models.assignment       # noqa: F401
 import app.models.assessment       # noqa: F401
+import app.models.internship       # noqa: F401
 

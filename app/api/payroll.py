@@ -666,14 +666,9 @@ def preview_payroll(
     year = month_start.year
     year_start, year_end = date_type(year, 1, 1), date_type(year, 12, 31)
 
-    employees_by_id = {
-        e.id: e
-        for e in db.query(Employee).all()
-    }
-    employees_by_name = {
-        _normalize_name(e.name): e
-        for e in db.query(Employee).all()
-    }
+    employees = db.query(Employee).all()
+    employees_by_id = {e.id: e for e in employees}
+    employees_by_name = {_normalize_name(e.name): e for e in employees}
 
     # Monthly Pay is driven entirely from the `salary` table (the Pay tab's source
     # of truth) — an employee only reaches this run once they have a row there.
