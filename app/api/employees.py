@@ -54,6 +54,7 @@ from app.services.email_service import try_send_email_changed_email
 from app.services.identity_validator import check_duplicate_identity
 from app.services import audit_service
 from app.services import document_service as _doc_svc
+from app.services import internship_service
 
 # Column → display name for audit diffs. Anything unmapped falls back to a humanised
 # column name, so a new field still shows up rather than being silently dropped.
@@ -75,6 +76,7 @@ EMPLOYEE_FIELD_LABELS = {
     "slack_user_id": "Slack user ID",
     "date_of_joining": "Date of joining",
     "converted_to_fulltime_at": "Full-time start date",
+    "internship_end_date": "Internship end date",
     "mentor_id": "Mentor",
 }
 
@@ -356,14 +358,17 @@ def check_employee_access(employee: Employee, current_user: User):
         raise HTTPException(status_code=403, detail="Access denied")
 
 
-def _generate_letter(employee_id: int, doc_type: str, uploaded_by: Optional[int]) -> None:
+def _generate_letter(
+    employee_id: int, doc_type: str, uploaded_by: Optional[int], values: Optional[dict] = None
+) -> None:
     """Background: create an offer letter. Opens its own session; the request's is closed."""
     from app.db.database import SessionLocal
 
     db = SessionLocal()
     try:
         _doc_svc.generate_document(
-            employee_id=employee_id, doc_type=doc_type, db=db, uploaded_by=uploaded_by
+            employee_id=employee_id, doc_type=doc_type, db=db, uploaded_by=uploaded_by,
+            dynamic_data=values,
         )
     except Exception as exc:
         db.rollback()
@@ -404,6 +409,9 @@ def create_employee(
     # Enforce unique physical identity check
     check_duplicate_identity(db, email=payload.email, phone=payload.phone)
 
+    if payload.internship_end_date and current_user.role not in ("admin", "hr"):
+        raise HTTPException(status_code=403, detail="Only Admin or HR can set the internship end date.")
+
     data = payload.dict()
     # Salary is encrypted at rest — never store the plaintext column.
     plain_salary = data.pop("base_salary", None)
@@ -415,6 +423,8 @@ def create_employee(
         employee.base_salary_enc = encrypt_salary(plain_salary)
     db.add(employee)
     db.flush()
+    if employee.internship_end_date:
+        internship_service.set_end_date(db, employee, employee.internship_end_date)
 
     temp_password = _gen_temp_password()
     user = User(
@@ -1160,6 +1170,20 @@ def list_employees_paginated(
     }
 
 
+@router.get("/{employee_id}/list-page", dependencies=[Depends(require_role("admin", "pm"))])
+def employee_list_page(
+    employee_id: int,
+    limit: int = Query(10, ge=1, le=100),
+    db: Session = Depends(get_db, scope="function"),
+    current_user: User = Depends(get_current_user),
+):
+    """Which page of the unfiltered `/paginated` list (newest first) this person is on."""
+    listed, _ = _build_filtered_employees_query(db=db, current_user=current_user)
+    if not listed.filter(Employee.id == employee_id).count():
+        raise HTTPException(status_code=404, detail="This person is not in the employee list")
+    return {"page": listed.filter(Employee.id > employee_id).count() // limit + 1}
+
+
 @router.get("/status/active", response_model=list[EmployeeResponse], dependencies=[Depends(require_role("admin", "pm"))])
 def get_active_employees(db: Session = Depends(get_db, scope="function")):
     return db.query(Employee).filter(Employee.status == "active").all()
@@ -1461,6 +1485,15 @@ def update_employee(
                 detail="Date of joining is already recorded and locked. Please contact Admin or HR to modify it."
             )
 
+    # The date decides when HR is reminded and when an internship counts as over. Sending it
+    # back unchanged is fine, so other fields can still be saved.
+    end_date_changed = (
+        "internship_end_date" in requested_fields
+        and payload.internship_end_date != employee.internship_end_date
+    )
+    if end_date_changed and current_user.role not in ("admin", "hr"):
+        raise HTTPException(status_code=403, detail="Only Admin or HR can change the internship end date.")
+
     # Deliberately NOT has_team_read: this restricts *writing*, and a team lead reads
     # everything without being allowed to change designations, salary or status. Adding
     # "team_lead" here would let a view-only role rewrite these fields.
@@ -1543,6 +1576,8 @@ def update_employee(
     old_role = linked_user.role if linked_user else None
 
     old_employee_name = employee.name
+    if end_date_changed:
+        internship_service.set_end_date(db, employee, update_data["internship_end_date"])
     for key, value in update_data.items():
         setattr(employee, key, value)
 
@@ -1798,6 +1833,95 @@ class ConvertToFulltimeBody(BaseModel):
     designation: Optional[str] = None    # optionally update designation on promotion
 
 
+def promote_to_fulltime(
+    db: Session,
+    employee: Employee,
+    *,
+    actor: Optional[User],
+    designation: Optional[str] = None,
+    converted_by: Optional[int] = None,
+    effective: Optional[datetime] = None,
+    request: Optional[Request] = None,
+) -> None:
+    """Turn an intern into a full-time employee in place. Does not commit.
+
+    `actor` is None when the daily job carries out an earlier decision; `converted_by` then
+    says whose decision it was.
+    """
+    old_type = employee.employee_type
+    old_designation = employee.designation
+
+    employee.previous_employee_type = employee.employee_type
+    employee.employee_type = "Full-time"
+    employee.converted_to_fulltime_at = effective or datetime.now(timezone.utc).replace(tzinfo=None)
+    employee.converted_by = actor.id if actor else converted_by
+    if designation:
+        employee.designation = designation
+
+    # Keep the linked auth user's role and employment type in sync (designation may have changed).
+    linked_user = db.query(User).filter(User.employee_id == employee.id).first()
+    old_login_role = linked_user.role if linked_user else None
+    if linked_user:
+        if designation:
+            linked_user.role = get_user_role_from_designation(employee.designation)
+        elif linked_user.role not in ("admin", "hr"):
+            linked_user.role = get_user_role_from_designation(employee.designation)
+        linked_user.employment_type = "Full-time"
+        # In-app audit/notification for the employee.
+        db.add(Notification(
+            user_id=linked_user.id,
+            title="Converted to Full-time",
+            message=(
+                f"Your employment type has been updated to Full-time"
+                f"{f' ({employee.designation})' if employee.designation else ''}. "
+                "Full-time leave entitlements now apply."
+            ),
+            type="employee_converted",
+        ))
+
+    # Keep corresponding salary record in sync
+    _sync_employee_to_salary(db, employee, type_changed=True)
+    audit_service.record(
+        db,
+        actor=actor,
+        action="employee.promoted_fulltime",
+        category="Employees",
+        action_type="Promoted",
+        entity_type="employee",
+        entity_id=employee.id,
+        entity_name=employee.name,
+        subject_employee_id=employee.id,
+        subject_name=employee.name,
+        details=audit_service.changes(
+            audit_service.field_diff("Employee type", old_type, employee.employee_type),
+            audit_service.field_diff("Designation", old_designation, employee.designation),
+            audit_service.field_diff(
+                "Login role", old_login_role, linked_user.role if linked_user else None
+            ),
+        ),
+        summary=(
+            f"Promoted {employee.name} from {old_type} to Full-time"
+            + (f" as {employee.designation}" if designation else "")
+            + " — full-time leave entitlements now apply"
+        ),
+        request=request,
+    )
+
+    if designation:
+        old_desig = (old_designation or "").strip()
+        new_desig = (employee.designation or "").strip()
+        if old_desig.lower() != new_desig.lower():
+            _sync_employee_leadership_across_projects(db, employee)
+
+    # Sync dynamic cluster membership (full_time & designation cohorts) inside savepoint
+    try:
+        from app.services.cluster_service import sync_dynamic_clusters_for_employee
+        with db.begin_nested():
+            sync_dynamic_clusters_for_employee(db, employee.id)
+    except Exception as _c_exc:
+        logger.warning("[convert_to_fulltime] Dynamic cluster sync failed: %s", _c_exc)
+
+
 # ✅ CONVERT INTERN → FULL-TIME (in place — preserves all linked history)
 @router.post("/{employee_id}/convert-to-fulltime", response_model=EmployeeResponse)
 def convert_to_fulltime(
@@ -1826,80 +1950,11 @@ def convert_to_fulltime(
             detail=f"Only interns or contractors can be converted to full-time (current type: {employee.employee_type}).",
         )
 
-    old_type = employee.employee_type
-    old_designation = employee.designation
-
-    employee.previous_employee_type = employee.employee_type
-    employee.employee_type = "Full-time"
-    employee.converted_to_fulltime_at = datetime.now(timezone.utc).replace(tzinfo=None)
     # Promoter comes from the session. body.converted_by is client-supplied and
     # therefore not trustworthy for a record of who made the decision.
-    employee.converted_by = current_user.id
-    if body.designation:
-        employee.designation = body.designation
-
-    # Keep the linked auth user's role and employment type in sync (designation may have changed).
-    linked_user = db.query(User).filter(User.employee_id == employee.id).first()
-    old_login_role = linked_user.role if linked_user else None
-    if linked_user:
-        if body.designation:
-            linked_user.role = get_user_role_from_designation(employee.designation)
-        elif linked_user.role not in ("admin", "hr"):
-            linked_user.role = get_user_role_from_designation(employee.designation)
-        linked_user.employment_type = "Full-time"
-        # In-app audit/notification for the employee.
-        db.add(Notification(
-            user_id=linked_user.id,
-            title="Converted to Full-time",
-            message=(
-                f"Your employment type has been updated to Full-time"
-                f"{f' ({employee.designation})' if employee.designation else ''}. "
-                "Full-time leave entitlements now apply."
-            ),
-            type="employee_converted",
-        ))
-
-    # Keep corresponding salary record in sync
-    _sync_employee_to_salary(db, employee, type_changed=True)
-    audit_service.record(
-        db,
-        actor=current_user,
-        action="employee.promoted_fulltime",
-        category="Employees",
-        action_type="Promoted",
-        entity_type="employee",
-        entity_id=employee.id,
-        entity_name=employee.name,
-        subject_employee_id=employee.id,
-        subject_name=employee.name,
-        details=audit_service.changes(
-            audit_service.field_diff("Employee type", old_type, employee.employee_type),
-            audit_service.field_diff("Designation", old_designation, employee.designation),
-            audit_service.field_diff(
-                "Login role", old_login_role, linked_user.role if linked_user else None
-            ),
-        ),
-        summary=(
-            f"Promoted {employee.name} from {old_type} to Full-time"
-            + (f" as {employee.designation}" if body.designation else "")
-            + " — full-time leave entitlements now apply"
-        ),
-        request=http_request,
+    promote_to_fulltime(
+        db, employee, actor=current_user, designation=body.designation, request=http_request
     )
-
-    if body.designation:
-        old_desig = (old_designation or "").strip()
-        new_desig = (employee.designation or "").strip()
-        if old_desig.lower() != new_desig.lower():
-            _sync_employee_leadership_across_projects(db, employee)
-
-    # Sync dynamic cluster membership (full_time & designation cohorts) inside savepoint
-    try:
-        from app.services.cluster_service import sync_dynamic_clusters_for_employee
-        with db.begin_nested():
-            sync_dynamic_clusters_for_employee(db, employee.id)
-    except Exception as _c_exc:
-        logger.warning("[convert_to_fulltime] Dynamic cluster sync failed: %s", _c_exc)
 
     db.commit()
     db.refresh(employee)
@@ -1913,6 +1968,84 @@ def convert_to_fulltime(
     )
 
     return employee
+
+
+def archive_employee(
+    db: Session, employee: Employee, *, actor: Optional[User], request: Optional[Request] = None
+) -> None:
+    """Archive an employee and close their portal access. Does not commit."""
+    old_status = employee.status
+    employee.status = "archived"
+
+    # Deactivate associated user account
+    linked_user = db.query(User).filter(User.employee_id == employee.id).first()
+    if not linked_user:
+        linked_user = db.query(User).filter(User.email == employee.email).first()
+    if linked_user:
+        linked_user.is_active = False
+
+    # Clear allocations for this employee — counted before the delete so the entry
+    # can say how many project assignments this silently removed.
+    removed_allocations = db.query(Allocation).filter(
+        Allocation.employee_id == employee.id,
+        Allocation.is_active == True
+    ).count()
+    db.query(Allocation).filter(Allocation.employee_id == employee.id).update(
+        {"is_active": False, "deactivated_reason": "Employee archived"},
+        synchronize_session=False
+    )
+
+    # Cancel any active onboarding pipeline for this candidate
+    cand_user_id = linked_user.id if linked_user else db.query(User.id).filter(User.employee_id == employee.id).scalar()
+    if cand_user_id:
+        active_pipes = db.query(OnboardingPipeline).filter(
+            OnboardingPipeline.candidate_id == cand_user_id,
+            OnboardingPipeline.status.in_(["pending_confirmation", "in_progress", "day_5_pending"]),
+        ).all()
+        for pipe in active_pipes:
+            pipe.status = "cancelled"
+
+    # Remove from dynamic cluster memberships and cancel unstarted assessments
+    try:
+        from app.services.cluster_service import sync_dynamic_clusters_for_employee
+        with db.begin_nested():
+            sync_dynamic_clusters_for_employee(db, employee.id)
+    except Exception as _c_exc:
+        logger.warning("[archive_employee] Dynamic cluster cleanup failed for employee %s: %s", employee.id, _c_exc)
+
+    db.flush()
+
+    audit_service.record(
+        db,
+        actor=actor,
+        action="employee.archived",
+        category="Employees",
+        action_type="Archived",
+        entity_type="employee",
+        entity_id=employee.id,
+        entity_name=employee.name,
+        subject_employee_id=employee.id,
+        subject_name=employee.name,
+        details=audit_service.changes(
+            audit_service.field_diff("Status", old_status, "archived"),
+            audit_service.field_diff(
+                "Login access", "active", "disabled" if linked_user else None
+            ),
+            audit_service.field_diff(
+                "Project allocations removed", None, removed_allocations or None
+            ),
+        ),
+        summary=(
+            f"Archived {employee.name} — login disabled"
+            + (
+                f" and {removed_allocations} project allocation"
+                f"{'s' if removed_allocations != 1 else ''} removed"
+                if removed_allocations
+                else ""
+            )
+        ),
+        request=request,
+    )
 
 
 # ✅ DELETE EMPLOYEE (SOFT-ARCHIVE)
@@ -1929,79 +2062,7 @@ def delete_employee(
         raise HTTPException(status_code=404, detail="Employee not found")
 
     try:
-        old_status = employee.status
-        employee.status = "archived"
-
-        # Deactivate associated user account
-        linked_user = db.query(User).filter(User.employee_id == employee.id).first()
-        if not linked_user:
-            linked_user = db.query(User).filter(User.email == employee.email).first()
-        if linked_user:
-            linked_user.is_active = False
-
-        # Clear allocations for this employee — counted before the delete so the entry
-        # can say how many project assignments this silently removed.
-        removed_allocations = db.query(Allocation).filter(
-            Allocation.employee_id == employee.id,
-            Allocation.is_active == True
-        ).count()
-        db.query(Allocation).filter(Allocation.employee_id == employee.id).update(
-            {"is_active": False, "deactivated_reason": "Employee archived"},
-            synchronize_session=False
-        )
-
-        # Cancel any active onboarding pipeline for this candidate
-        cand_user_id = linked_user.id if linked_user else db.query(User.id).filter(User.employee_id == employee.id).scalar()
-        if cand_user_id:
-            active_pipes = db.query(OnboardingPipeline).filter(
-                OnboardingPipeline.candidate_id == cand_user_id,
-                OnboardingPipeline.status.in_(["pending_confirmation", "in_progress", "day_5_pending"]),
-            ).all()
-            for pipe in active_pipes:
-                pipe.status = "cancelled"
-
-        # Remove from dynamic cluster memberships and cancel unstarted assessments
-        try:
-            from app.services.cluster_service import sync_dynamic_clusters_for_employee
-            with db.begin_nested():
-                sync_dynamic_clusters_for_employee(db, employee.id)
-        except Exception as _c_exc:
-            logger.warning("[archive_employee] Dynamic cluster cleanup failed for employee %s: %s", employee.id, _c_exc)
-
-        db.flush()
-
-        audit_service.record(
-            db,
-            actor=current_user,
-            action="employee.archived",
-            category="Employees",
-            action_type="Archived",
-            entity_type="employee",
-            entity_id=employee.id,
-            entity_name=employee.name,
-            subject_employee_id=employee.id,
-            subject_name=employee.name,
-            details=audit_service.changes(
-                audit_service.field_diff("Status", old_status, "archived"),
-                audit_service.field_diff(
-                    "Login access", "active", "disabled" if linked_user else None
-                ),
-                audit_service.field_diff(
-                    "Project allocations removed", None, removed_allocations or None
-                ),
-            ),
-            summary=(
-                f"Archived {employee.name} — login disabled"
-                + (
-                    f" and {removed_allocations} project allocation"
-                    f"{'s' if removed_allocations != 1 else ''} removed"
-                    if removed_allocations
-                    else ""
-                )
-            ),
-            request=http_request,
-        )
-
+        archive_employee(db, employee, actor=current_user, request=http_request)
         db.commit()
         return {"message": "Employee archived successfully"}
     except SQLAlchemyError:
