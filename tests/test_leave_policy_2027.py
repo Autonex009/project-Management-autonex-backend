@@ -307,3 +307,30 @@ def test_chat_slack_and_api_holidays_2027():
     finally:
         db.close()
         Base.metadata.drop_all(bind=engine)
+
+
+def test_plan_leave_moves_a_past_month_to_next_year(monkeypatch):
+    from app.db.database import Base
+    from app.models.employee import Employee
+    from app.services import chat_tools
+
+    monkeypatch.setattr(chat_tools, "today_ist", lambda: date(2026, 12, 30))
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(bind=engine)
+    db = sessionmaker(bind=engine)()
+    try:
+        emp = Employee(name="Asha", email="asha@x.com", employee_type="Full-time", status="active", date_of_joining=date(2025, 1, 1))
+        db.add(emp)
+        db.commit()
+
+        august = chat_tools.plan_leave(emp.id, 5, 8, db)
+        assert august["target_year"] == 2027
+        assert august["suggestions"] and all(s["start_date"].startswith("2027-08") for s in august["suggestions"])
+
+        # No month given in December means January, not a December that is ending.
+        assert chat_tools.plan_leave(emp.id, 3, None, db)["target_month"] == 1
+        # The month we are in stays in this year.
+        assert chat_tools.plan_leave(emp.id, 1, 12, db)["target_year"] == 2026
+    finally:
+        db.close()
+        engine.dispose()
