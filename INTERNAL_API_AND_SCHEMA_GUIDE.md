@@ -6,7 +6,7 @@
 
 ## 1. All `GET` APIs
 
-Total `GET` endpoints discovered: **159**
+Total `GET` endpoints discovered: **164**
 
 - **Auth:** Most `/api/*` endpoints require `Authorization: Bearer <jwt>` (obtained via `POST /api/auth/login`).
 - **OpenAPI Spec:** When the server is running, `/openapi.json` and `/docs` expose full request/response schemas.
@@ -160,6 +160,7 @@ Total `GET` endpoints discovered: **159**
 | `GET` | `/api/employees/{employee_id}/active-projects` | `get_current_user` | Fetches the active projects a specific employee (Team Lead or PM) leads or manages. |
 | `GET` | `/api/employees` | `require_role('admin', 'pm', 'team_lead'` |  |
 | `GET` | `/api/employees/paginated` | `require_role('admin', 'pm'` |  |
+| `GET` | `/api/employees/{employee_id}/list-page` | `require_role('admin', 'pm'` | Page of the unfiltered list a person is on |
 | `GET` | `/api/employees/status/active` | `require_role('admin', 'pm'` |  |
 | `GET` | `/api/employees/status/inactive` | `require_role('admin', 'pm'` |  |
 | `GET` | `/api/employees/status/idle` | `require_role('admin', 'pm'` |  |
@@ -193,6 +194,15 @@ Total `GET` endpoints discovered: **159**
 | Method | Path | Auth / Role Dependency | Summary |
 | :--- | :--- | :--- | :--- |
 | `GET` | `/api/hiring/preview` | `require_role('admin'` | Show which hired candidates would be imported — no DB writes. |
+
+### `app/api/internships.py`
+
+| Method | Path | Auth / Role Dependency | Summary |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/api/internships` | `require_role('admin', 'pm'` | Active interns with end date, state and open decision. PMs and leads get their own interns only. |
+| `GET` | `/api/internships/summary` | `require_role('admin', 'pm'` | Counts for the tabs and cards of the Internships page. |
+| `GET` | `/api/internships/export` | `require_role('admin', 'pm'` | The same list as an Excel file. |
+| `GET` | `/api/internships/reminders` | `require_role('admin', 'hr'` | When, to whom and how internship reminders are sent. |
 
 ### `app/api/leaves.py`
 
@@ -803,6 +813,41 @@ Total `GET` endpoints discovered: **159**
 | `created_at` | `TIMESTAMP` | YES | - |
 | `updated_at` | `TIMESTAMP` | YES | - |
 
+#### `internships`
+
+`employees.internship_end_date` holds the date in force; this table holds the dates first agreed.
+Written only by `app/services/internship_service.py`.
+
+| Column | Type | Nullable | Key / FK |
+| :--- | :--- | :--- | :--- |
+| `id` | `INTEGER` | NO | PK |
+| `employee_id` | `INTEGER` | NO | FK -> `employees.id`, unique |
+| `start_date` | `DATE` | YES | - |
+| `end_date` | `DATE` | YES | - |
+| `note` | `TEXT` | YES | - |
+| `last_reminded_on` | `DATE` | YES | - |
+| `created_at` | `TIMESTAMP` | NO | - |
+| `updated_at` | `TIMESTAMP` | NO | - |
+
+#### `internship_decisions`
+
+One extension, full-time offer or exit. At most one `open` row per internship.
+
+| Column | Type | Nullable | Key / FK |
+| :--- | :--- | :--- | :--- |
+| `id` | `INTEGER` | NO | PK |
+| `internship_id` | `INTEGER` | NO | FK -> `internships.id` |
+| `kind` | `VARCHAR(16)` | NO | `extend`, `full_time`, `end` |
+| `old_end_date` | `DATE` | YES | - |
+| `new_date` | `DATE` | NO | - |
+| `step1_done_at` | `TIMESTAMP` | YES | - |
+| `step2_done_at` | `TIMESTAMP` | YES | - |
+| `step3_done_at` | `TIMESTAMP` | YES | - |
+| `status` | `VARCHAR(16)` | NO | `open`, `done`, `cancelled` |
+| `decided_by` | `INTEGER` | YES | FK -> `users.id` |
+| `created_at` | `TIMESTAMP` | NO | - |
+| `updated_at` | `TIMESTAMP` | NO | - |
+
 #### `leaves` (rows: `1605`)
 
 | Column | Type | Nullable | Key / FK |
@@ -1230,7 +1275,7 @@ Total `GET` endpoints discovered: **159**
 
 ### 2.2 Alembic Migrations (`alembic/versions/`)
 
-Total migration files: **37**
+Total migration files: **39**
 
 | Revision | Down Revision | Migration File |
 | :--- | :--- | :--- |
@@ -1271,6 +1316,8 @@ Total migration files: **37**
 | `k4l5m6n7o8p9` | `"j3k4l5m6n7o8"` | `k4l5m6n7o8p9_ensure_feature04_schema_parity.py` |
 | `l5m6n7o8p9q0` | `"k4l5m6n7o8p9"` | `l5m6n7o8p9q0_drop_assignment_reminder_logs.py` |
 | `m6n7o8p9q0r1` | `"l5m6n7o8p9q0"` | `m6n7o8p9q0r1_add_cluster_purpose.py` |
+| `n7o8p9q0r1s2` | `"m6n7o8p9q0r1"` | `n7o8p9q0r1s2_notification_indexes.py` |
+| `o8p9q0r1s2t3` | `"n7o8p9q0r1s2"` | `o8p9q0r1s2t3_add_internships.py` |
 
 ---
 
