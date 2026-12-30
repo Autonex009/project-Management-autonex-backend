@@ -11,7 +11,7 @@ from arq.connections import RedisSettings
 import anyio.to_thread
 
 from app.db.database import Base, engine
-from app.models import project, allocation, leave, employee, parent_project, user, sub_project, guideline, side_project, skill, notification, wfh, signup_request, referral, payroll, performance_review, perf_eval, onboarding, company_settings, wifi_network, chat, encord_analytics, encord_activity, vendor, audit_log, employee_badge, onboarding_pipeline, employee_document, weekly_compensation, cluster, assignment, assessment
+from app.models import project, allocation, leave, employee, parent_project, user, sub_project, guideline, side_project, skill, notification, wfh, signup_request, referral, payroll, performance_review, perf_eval, onboarding, company_settings, wifi_network, chat, encord_analytics, encord_activity, vendor, audit_log, employee_badge, onboarding_pipeline, employee_document, weekly_compensation, cluster, assignment, assessment, internship
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
@@ -75,7 +75,13 @@ async def lifespan(app: FastAPI):
     # schema is managed solely by migrations.
     if os.getenv("SKIP_DB_BOOTSTRAP", "false").lower() != "true":
         try:
-            Base.metadata.create_all(bind=engine)
+            # Tables marked migration_only are created by Alembic alone. Creating them here
+            # would let a local server change whatever database its .env points to, and the
+            # migration would then fail because they already exist.
+            Base.metadata.create_all(
+                bind=engine,
+                tables=[t for t in Base.metadata.sorted_tables if not t.info.get("migration_only")],
+            )
         except Exception as e:
             logger.error("Schema create_all failed at startup: %s", e)
         try:
