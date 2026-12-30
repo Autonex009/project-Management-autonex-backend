@@ -708,8 +708,8 @@ def send_internship_ending_alert(
         headline = "Your internship ends in <strong>7 days</strong>."
         colour = "#f97316"
     else:
-        subject = f"Internship Ending in {days_remaining} Days — {to_name}"
-        headline = f"Your internship ends in <strong>{days_remaining} days</strong>."
+        subject = f"Internship Ending in {days_remaining} Day{'s' if days_remaining != 1 else ''} — {to_name}"
+        headline = f"Your internship ends in <strong>{days_remaining} day{'s' if days_remaining != 1 else ''}</strong>."
         colour = "#3b82f6"
 
     html = f"""<!DOCTYPE html>
@@ -744,4 +744,47 @@ def try_send_internship_ending_alert(**kwargs) -> bool:
         return True
     except Exception as exc:
         logger.warning("[email] Internship ending alert failed: %s", exc)
+        return False
+
+
+def send_internship_reminder_email(
+    *, to_email: str, to_name: str, title: str, rows: list[tuple[str, str, str]], portal_url: str
+) -> None:
+    """One summary of every internship this person should look at. Rows are (name, date, when)."""
+    from html import escape
+
+    lines = "".join(
+        f"""<tr>
+          <td style="padding:10px 12px;border-top:1px solid #E1E5F0;color:#0D1230;">{escape(name)}</td>
+          <td style="padding:10px 12px;border-top:1px solid #E1E5F0;color:#414863;">{escape(end)}</td>
+          <td style="padding:10px 12px;border-top:1px solid #E1E5F0;color:#414863;">{escape(when.capitalize())}</td>
+        </tr>"""
+        for name, end, when in rows
+    )
+    html = f"""<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"/></head>
+<body style="font-family:Arial,sans-serif;background:#F5F6FB;margin:0;padding:32px;">
+  <table width="600" cellpadding="0" cellspacing="0" style="background:#fff;border-radius:12px;overflow:hidden;margin:0 auto;">
+    <tr><td style="background:#001962;padding:24px 32px;">
+      <h1 style="color:#fff;margin:0;font-size:20px;">{escape(title)}</h1>
+    </td></tr>
+    <tr><td style="padding:32px;">
+      <p style="font-size:15px;color:#0D1230;margin:0 0 16px;">Hi {escape(to_name)}, please decide what happens next: extend, make full-time or end.</p>
+      <table width="100%" cellpadding="0" cellspacing="0" style="font-size:14px;border-collapse:collapse;">{lines}</table>
+      <p style="margin:28px 0 0;"><a href="{escape(portal_url)}" style="background:#3442D9;color:#fff;text-decoration:none;padding:12px 22px;border-radius:10px;font-size:14px;display:inline-block;">Open Internships</a></p>
+      <p style="font-size:12px;color:#5D657F;margin:28px 0 0;">HR can change these reminders on the Internships page.</p>
+    </td></tr>
+  </table>
+</body>
+</html>"""
+    _send(to_email=to_email, to_name=to_name, subject=title, html_body=html)
+
+
+def try_send_internship_reminder_email(**kwargs) -> bool:
+    try:
+        send_internship_reminder_email(**kwargs)
+        return True
+    except Exception as exc:
+        logger.warning("[email] Internship reminder failed: %s", exc)
         return False
