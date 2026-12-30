@@ -684,111 +684,83 @@ def _scheduled_evening_report() -> None:
 
 
 def _check_internship_endings() -> None:
-    """Daily job: fire 30d, 7d and 0d alerts for interns whose internship_end_date
-    is approaching or has arrived today.
+    """Daily job: carry out internship decisions whose date has come, then send one reminder
+    per person about the internships that still need one. HR picks who, when and how in the
+    portal.
 
-    For each match:
-      - Creates an in-app Notification for every HR / admin user.
-      - Sends an email alert to the intern themselves.
-    Failures per-employee are logged and swallowed so one bad record never
-    blocks the rest.
+    The name is stored with the job in the database, so it must not change.
     """
-    from datetime import date
-    from app.models.employee import Employee
-    from sqlalchemy import or_, update
-    from app.models.user import User
-    from app.models.notification import Notification
-    from app.constants.leave_types import is_intern_or_contractor
-    from app.services.email_service import try_send_internship_ending_alert
+    import time
 
-    ALERT_DAYS = [0, 7, 30]
+    from app.api.employees import _generate_letter, _notify_promoted_to_fulltime
+    from app.services import internship_service as svc
+    from app.services.email_service import (
+        try_send_internship_ending_alert,
+        try_send_internship_reminder_email,
+    )
+    from app.services.slack_service import SlackRateLimitError, try_send_internship_reminder_dm
+    from app.utils.business_time import today_ist
 
+    # Stage 1: database only. Nothing is sent while a connection is held.
     db = SessionLocal()
+    letters, converted, reminders, settings = [], [], [], {}
     try:
-        today = date.today()
-
-        # Fetch all HR/admin user IDs for in-app notifications
-        hr_admin_user_ids = [
-            uid
-            for (uid,) in db.query(User.id).filter(
-                User.role.in_(["hr", "admin"]),
-                User.is_active == True,
-            ).all()
-        ]
-
-        total_alerts = 0
-        for days in ALERT_DAYS:
-            from datetime import timedelta
-            target_date = today + timedelta(days=days)
-
-            interns = (
-                db.query(Employee)
-                .filter(
-                    Employee.status == "active",
-                    Employee.internship_end_date == target_date,
-                )
-                .all()
-            )
-
-            for emp in interns:
-                end_str = emp.internship_end_date.strftime("%d %B %Y")
-                try:
-                    # ── In-app notifications for HR/admins ──────────────────
-                    if days == 0:
-                        title = f"{emp.name}'s internship ends today"
-                        msg = (
-                            f"{emp.name} ({emp.designation or 'Intern'})'s internship ends "
-                            f"today ({end_str}). Please take the necessary action."
-                        )
-                        notif_type = "internship_ending_today"
-                    else:
-                        title = f"{emp.name}'s internship ends in {days} day{'s' if days != 1 else ''}"
-                        msg = (
-                            f"{emp.name} ({emp.designation or 'Intern'})'s internship is "
-                            f"ending on {end_str} ({days} day{'s' if days != 1 else ''} away)."
-                        )
-                        notif_type = f"internship_ending_{days}d"
-
-                    for uid in hr_admin_user_ids:
-                        db.add(Notification(
-                            user_id=uid,
-                            title=title,
-                            message=msg,
-                            type=notif_type,
-                        ))
-
-                    # ── Email alert to the intern ───────────────────────────
-                    linked_user = (
-                        db.query(User)
-                        .filter(User.employee_id == emp.id, User.is_active == True)
-                        .first()
-                    )
-                    if linked_user:
-                        try_send_internship_ending_alert(
-                            to_email=emp.email,
-                            to_name=emp.name,
-                            days_remaining=days,
-                            internship_end_date=end_str,
-                        )
-
-                    total_alerts += 1
-                except Exception as exc:
-                    logger.error(
-                        "[scheduler] Internship alert failed for employee %s: %s",
-                        emp.id, exc,
-                    )
-
-        if total_alerts:
-            db.commit()
-        logger.info(
-            "[scheduler] Internship endings check: fired %d alert(s) for dates %s",
-            total_alerts,
-            [str(today + __import__('datetime').timedelta(days=d)) for d in ALERT_DAYS],
-        )
-    except Exception as exc:
-        logger.error("[scheduler] Internship endings check failed: %s", exc)
+        today = today_ist()
+        for employee, outcome in svc.apply_due_decisions(db, today):
+            letters += [(employee.id, *letter, outcome.decision.decided_by) for letter in outcome.letters]
+            if outcome.decision.kind == "full_time":
+                converted.append((employee.id, employee.name, employee.designation))
+        svc.close_stale_decisions(db)
+        settings = svc.reminder_settings(db)
+        reminders = svc.collect_reminders(db, today, settings)
+        # Saved before anything is sent: a crash may lose a message but never repeats one.
+        db.commit()
+    except Exception:
+        db.rollback()
+        logger.exception("[scheduler] Internship check failed")
+        # What was already applied still needs its letters.
+        reminders = []
     finally:
         db.close()
+
+    # Stage 2: network only.
+    for employee_id, doc_type, values, decided_by in letters:
+        _generate_letter(employee_id, doc_type, decided_by, values)
+    for person in converted:
+        _notify_promoted_to_fulltime(*person)
+
+    base = (os.getenv("FRONTEND_URL") or "").strip().rstrip("/")
+    portal = {"admin": "admin", "hr": "hr", "pm": "pm", "team_lead": "pm"}
+    channels = settings.get("channels", [])
+    for r in reminders:
+        url = f"{base}/employee/dashboard" if r.own else f"{base}/{portal.get(r.role, 'employee')}/internships"
+        if "email" in channels:
+            if r.own:
+                _, end, left = r.interns[0]
+                try_send_internship_ending_alert(
+                    to_email=r.email, to_name=r.name, days_remaining=left,
+                    internship_end_date=end.strftime("%d %B %Y"),
+                )
+            else:
+                try_send_internship_reminder_email(
+                    to_email=r.email, to_name=r.name, title=r.title, portal_url=url,
+                    rows=[(name, svc.nice_date(end), svc.days_words(left)) for name, end, left in r.interns],
+                )
+        if "slack" in channels:
+            message = dict(slack_user_id=r.slack_user_id, email=r.email, title=r.title, text=r.text, url=url)
+            try:
+                try_send_internship_reminder_dm(**message)
+            except SlackRateLimitError as exc:
+                time.sleep(exc.retry_after_seconds)
+                try:
+                    try_send_internship_reminder_dm(**message)
+                except SlackRateLimitError:
+                    logger.warning("[scheduler] Slack is still limiting us; one internship reminder was not sent")
+            time.sleep(1.5)
+    logger.info(
+        "[scheduler] Internships: %d reminder(s), %d letter(s), %d conversion(s)",
+        len(reminders), len(letters), len(converted),
+    )
 
 
 def start_scheduler() -> None:
@@ -1003,7 +975,7 @@ def start_scheduler() -> None:
     except Exception:
         pass
 
-    # Internship lifecycle alerts — 30d, 7d, and 0d warnings (daily at 9:00 AM IST)
+    # Internship decisions and reminders (daily at 9:00 AM IST)
     _scheduler.add_job(
         _check_internship_endings,
         trigger="cron",
