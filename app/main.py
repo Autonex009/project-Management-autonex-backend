@@ -22,6 +22,7 @@ from app.api.projects import router as project_router
 from app.api.allocations import router as allocation_router
 from app.api.leaves import router as leave_router
 from app.api.employees import router as employee_router
+from app.api.internships import router as internships_router
 from app.api.skills import router as skills_router
 from app.api.vendors import router as vendors_router
 from app.api.auth import router as auth_router
@@ -258,6 +259,7 @@ app.include_router(checkins_router)
 app.include_router(leave_router)
 app.include_router(analytics_me_router)
 app.include_router(skills_router)
+app.include_router(internships_router)
 app.include_router(wfh_router)
 app.include_router(perf_evals_router)
 app.include_router(analytics_router)
